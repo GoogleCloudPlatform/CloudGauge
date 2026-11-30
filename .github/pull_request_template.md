@@ -22,3 +22,7 @@ Title: a Conventional Commit line — it becomes the squash commit and the chang
 ## Stability surface
 
 <!-- "unchanged", or what changed in env vars, Terraform variables, roles/APIs, the BigQuery schema, CSV columns, check names, HTTP routes. -->
+
+## Decision record
+
+<!-- "ADR-0NN added" / "ADR-0NN superseded by ADR-0MM" in docs/decisions.md, or "none" when the change decides nothing that outlives it (docs/development.md › Recording decisions). -->

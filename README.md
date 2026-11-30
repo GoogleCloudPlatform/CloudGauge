@@ -93,6 +93,7 @@ A scope with more than `SCAN_SHARD_SIZE` projects (20) runs as parallel shards w
 | [docs/development.md](docs/development.md) | Local development, the test suite, the container, cutting a release, customising the policy table. |
 | [docs/stability.md](docs/stability.md) | The stability surface: configuration, Terraform variables, roles and APIs, the export schema, CSV columns, check names, routes — and the rule a release follows. |
 | [docs/roadmap.md](docs/roadmap.md) | What shipped in each release and what comes next. |
+| [docs/decisions.md](docs/decisions.md) | The architecture decision log: every durable choice since the modular application, with its context, alternatives and consequences. |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | Every release since v5, newest first. |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability — privately. |
 | [contributing.md](contributing.md) | Contributions and the Contributor License Agreement. |

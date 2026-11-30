@@ -44,6 +44,32 @@ docker run --rm cloudgauge-test
 
 **Cut a release.** The release number is written in one file, `VERSION` at the repository root (v20): `app/config.py` reads it and the image copies it. A release is one pull request that bumps it, bumps the same number in `terraform/versions.tf`'s `module_name` (a `provider_meta` block takes constants only, so it cannot read the file), and adds the release's `## vX — …` section at the top of `RELEASE_NOTES.md`; `tests/test_packaging.py` and `tests/test_terraform.py` check that the three agree, because the report's footer shows that version and every scan summary records it (it is how a scan tells a check new to the release from one that had nothing to check). Once it is merged, the tag publishes the release: `git fetch origin main && git tag -a v20.0.0 origin/main -m "v20.0.0" && git push origin v20.0.0` — `.github/workflows/release.yml` checks that the tag names that commit's `VERSION` and that the commit is on `main`, takes the release's section of the notes as the body (`tools/release_notes.py`) and creates the GitHub Release, a pre-release when the tag carries a suffix (`v20.0.0-rc.1`). Nothing is built by the release: every deployment method builds the image in the deployer's project from the tagged source. Nothing at runtime reads the release notes — the app image leaves out every `.md` file — and a checkout without them skips that check rather than failing. Pull-request titles are [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `ci:`, `build:`, `refactor:`, `test:`, `chore:`; `feat!:` for a change to the stability surface): the squash commit carries the title, so `git log main` reads as a changelog between two tags.
 
+## Recording decisions
+
+[docs/decisions.md](decisions.md) is the architecture decision log: one numbered record per durable choice, from the modular application (v5) on, with the context, the decision, the alternatives that were weighed and what followed. It exists so that a review a year from now can see *why*, not only *what*; the release notes say what shipped, the decision log says what was chosen and what was given up.
+
+**When to add one.** In the same pull request as the change, whenever the change decides something that outlives it: a new service, queue, store or data shape; a role, an API or a variable (anything on the [stability surface](stability.md)); a convention every check or every page follows; the release or rollout process; a dependency or build policy; a choice between two reasonable designs. A bug fix, a copy change or one more check under an existing convention needs none — write "none" in the pull request template's *Decision record* line.
+
+**How.** Append the next number at the end of the log and add its row to the index at the top, in this shape (the suite holds the shape, numbering and statuses: `tests/test_decisions.py`):
+
+```markdown
+## ADR-0NN — <the decision, as a short noun phrase> (<version>)
+
+**Status:** Accepted · **Since:** <version>, <date>
+
+**Context.** <the problem or the forces, two or three sentences>
+
+**Decision.** <what was chosen, concretely>
+
+**Alternatives.** <what else was weighed and why not; "none weighed" if so>
+
+**Consequences.** <what follows: what became easier, what is now a constraint, what to revisit>
+
+**References.** <RELEASE_NOTES.md › vX; a doc section; a pull request number>
+```
+
+A decision is never edited into something else: when it changes, the old record's status becomes `Superseded by ADR-0MM` (or `Deprecated` when nothing replaces it) and the new record says what changed and why. Keep the public repository's rule in mind: no internal names, hosts or links in the log.
+
 ## Customising the policy table
 
 The **Organization Policies** check scores the scope's effective policies against a table of constraints — `Name`, `Type`, `Recommended to set *`, `ID` — one row per constraint under a category row. Since v18.1 that table has three layers, none of which needs a rebuild:
