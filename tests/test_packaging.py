@@ -23,6 +23,7 @@ interpreters, so nothing imported by other tests hides an import-time effect:
 - the templates ship inside the package.
 """
 import contextlib
+import functools
 import json
 import os
 import pathlib
@@ -314,6 +315,91 @@ def test_every_asset_a_test_reads_reaches_the_test_image():
         assert f'assets/{name}' in copied, name  # into the application image (the data files) or the test image (the logo)
         assert f'!assets/{name}' in test_context, name
     assert {line for line in app_context if line.startswith('!assets/')} == {'!assets/gcp_best_practices.csv', '!assets/cloud_armor_rulesets.json'}
+
+
+# ---- The test image's file set, modelled from the two Dockerfiles and their ignore files, so a test that reads a file the
+# ---- image lacks fails here, in the repository run, and not at collection inside the image (v20.0.1's tag, then main after #33).
+
+def ignore_rules(name):
+    """``[(negated, regex)]`` in file order: Docker's matching — ``*`` and ``?`` stay within one path segment, ``**`` crosses
+    them, a trailing ``/`` means the directory and everything below, the last matching rule decides."""
+    rules = []
+    for pattern in (line.strip() for line in (ROOT / name).read_text(encoding='utf-8').splitlines()):
+        if not pattern or pattern.startswith('#'):
+            continue
+        negated, pattern = pattern.startswith('!'), pattern.lstrip('!').rstrip('/')
+        regex = ''.join('.*' if part == '**' else re.escape(part).replace(r'\*', '[^/]*').replace(r'\?', '[^/]') for part in re.split(r'(\*\*)', pattern))
+        rules.append((negated, re.compile(f'^{regex}(/.*)?$')))
+    return rules
+
+
+def excluded_from_context(path, rules):
+    verdict = False
+    for negated, regex in rules:
+        if regex.match(path):
+            verdict = not negated
+    return verdict
+
+
+def in_test_image(path):
+    """Whether ``path`` (relative to the repository) is in the test image: copied by Dockerfile (the application image,
+    under .dockerignore) or by Dockerfile.test (under Dockerfile.test.dockerignore), as a file or inside a directory."""
+    for dockerfile, ignore in (('Dockerfile', '.dockerignore'), ('Dockerfile.test', 'Dockerfile.test.dockerignore')):
+        rules = ignore_rules(ignore)
+        for line in (ROOT / dockerfile).read_text(encoding='utf-8').splitlines():
+            if not line.startswith('COPY '):
+                continue
+            for source in line.split()[1:-1]:
+                source = source.rstrip('/')
+                if (path == source or path.startswith(source + '/')) and not excluded_from_context(path, rules):
+                    return True
+    return False
+
+
+def files_tests_read_at_import():
+    """The repository files the test modules read while being imported — ``NAME = (ROOT / 'a' / 'b').read_text(...)`` at
+    module level, with the module's own path aliases (``TEMPLATES = ROOT / 'app' / 'templates'``) resolved."""
+    chain = r"(?:[A-Z_][A-Z0-9_]*(?:\.parent)*)(?: / '[^']+')*"
+    found = {}
+    for test in sorted((ROOT / 'tests').glob('*.py')):
+        source = test.read_text(encoding='utf-8').replace('pathlib.Path(__file__).resolve().parent.parent', 'ROOT')  # the idiom for ROOT itself
+        aliases = {'ROOT': ROOT}
+        for name, expression in re.findall(rf"^([A-Z_][A-Z0-9_]*) = ({chain})$", source, re.M):
+            base, *rest = expression.split(' / ')
+            value = aliases.get(base.split('.')[0])
+            if value is None:
+                continue
+            value = functools.reduce(lambda p, _: p.parent, base.split('.')[1:], value)
+            for segment in rest:
+                value = value / segment.strip("'")
+            aliases[name] = value
+        for expression in re.findall(rf"^[A-Z_][A-Z0-9_]* = \(?({chain})\)?\.read_(?:text|bytes)\(", source, re.M):
+            base, *rest = expression.split(' / ')
+            value = aliases.get(base.split('.')[0])
+            if value is None:
+                continue
+            value = functools.reduce(lambda p, _: p.parent, base.split('.')[1:], value)
+            for segment in rest:
+                value = value / segment.strip("'")
+            found[value.relative_to(ROOT).as_posix()] = test.name
+    return found
+
+
+def test_the_file_set_model_reads_the_ignore_files_as_docker_does():
+    assert in_test_image('app/templates/_design.css') and in_test_image('docs/decisions.md') and in_test_image('README.md')
+    assert in_test_image('assets/cloudgauge_icon.svg') and in_test_image('.github/pull_request_template.md')
+    assert not in_test_image('.github/workflows/ci.yml') and not in_test_image('assets/cloudgauge_logo.png') and not in_test_image('CONTRIBUTING.md')
+    assert not in_test_image('terraform/.terraform/providers') and not in_test_image('tests/__pycache__/x.pyc')
+
+
+def test_every_file_a_test_reads_at_import_is_in_the_test_image():
+    """The suite runs inside the test image (cloudbuild.yaml, CI's docker job); a module-level read of a file the image
+    does not carry breaks collection there and nowhere else — twice now. Every such file must be copied in, or the read
+    moved behind a skip (as test_release_tooling.py does for .github/workflows)."""
+    reads = files_tests_read_at_import()
+    assert {'docs/decisions.md', '.github/pull_request_template.md', 'app/templates/_design.css', 'assets/cloudgauge_icon.svg'} <= set(reads)
+    missing = sorted(f'{path} ({test})' for path, test in reads.items() if not (ROOT / path).is_file() or not in_test_image(path))
+    assert missing == [], 'read at import by a test but not in the test image: ' + ', '.join(missing)
 
 
 def test_app_needs_neither_vertexai_nor_aiplatform():
