@@ -8,8 +8,40 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.0.2`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.0.3`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.0.3 — The dependencies of December; the test image modelled
+
+A maintenance release: the month's dependency updates, and a repair of the repository's
+own build after the decision log of 30 November. No change to the checks, the roles,
+the API or the stability surface.
+
+### Dependencies
+
+- The December group (Dependabot #36): `google-genai` 3.3.0 → 3.6.1 (a minor within the
+  major adopted in v20.0.2; the executive summary and *Draft fixes* exercised on the canary
+  with it), `google-auth` 2.62.2 → 2.63.1, `google-cloud-storage` 3.17.1 → 3.17.2; for
+  development, `ruff` 0.17.5 → 0.17.6. The suite ran green under the new pins before the
+  merge, in the repository and inside the image.
+
+### Fixed
+
+- **The test image carries the pull request template.** `tests/test_decisions.py` (the
+  decision log, #33) reads `.github/pull_request_template.md` at import; the test image
+  left `.github/` out, so the suite that `cloudbuild.yaml` runs inside the image failed at
+  collection and `main` could not be built from 30 November to 7 December — the same
+  failure as the first `v20.0.1` tag, in a new place. Nothing deployed was affected.
+
+### Tests
+
+- `tests/test_packaging.py` models the test image's file set from the two Dockerfiles
+  and their ignore files (Docker's matching rules) and fails, in the ordinary repository
+  run, on any file a test module reads at import that the image would not carry — the
+  check that would have caught both incidents before a build. Eleven such reads today,
+  all present.
+- `tests/test_decisions.py` holds the architecture decision log (`docs/decisions.md`,
+  62 records since v5): numbering, statuses, the index and the practice around it.
 
 ## v20.0.2 — The lockup on every page; the dependencies of November
 
