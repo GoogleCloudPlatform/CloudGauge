@@ -2,6 +2,8 @@
 # Unlike .dockerignore, this keeps tests/ and the files the tests read.
 .git/
 .github/
+# The one file under .github/ a test reads (test_decisions.py); the workflows stay out and their tests skip.
+!.github/pull_request_template.md
 .venv/
 venv/
 **/__pycache__/
