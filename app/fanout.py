@@ -28,7 +28,13 @@ user's point of view nothing changed but the speed.
   Two shards finishing together both try; the task name is deterministic, so
   Cloud Tasks accepts only one. Because every shard lists the markers after
   writing its own, the last one always sees them all, so the trigger can't be
-  lost to a race.
+  lost to a race. A marker also records how long each check ran
+  (``check_seconds``) and the HTTP 429 answers the shard's instance received
+  while it ran (``rate_limited``, by API host; v20.1), and the shard's finishing
+  log lines name its slowest checks — the figures the sizing of the scope shard
+  rests on. Once the plan has returned, the shard's sink is closed: a check that
+  outlives the time budget keeps running until its request ends, but what it
+  writes after that no longer lands beside the marker.
 - ``/run-aggregation`` (``aggregate``) merges every shard's findings into one
   report, exactly as a single-task scan would have written it, uploads it,
   marks the job complete, and deletes the intermediate files.
@@ -60,6 +66,7 @@ from app.checks.registry import project_check_plan, scope_check_plan, shard_chec
 from app.checks.runner import error_finding, record_error, run_check_plan
 from app.config import JOB_TIME_LIMIT_FACTOR, MIN_JOB_TIME_LIMIT_SECONDS
 from app.reporting.html_report import generate_reports
+from app.services import rate_limits
 from app.services.resource_manager import folder_membership, get_active_compute_locations
 from app.services.results_store import ShardSink
 
@@ -179,6 +186,24 @@ def describe_projects(projects, max_ids=25):
     if len(ids) > max_ids:
         listed += f", and {len(ids) - max_ids:,} more"
     return f"{len(ids):,} project{'' if len(ids) == 1 else 's'} ({listed})"
+
+
+SLOWEST_CHECKS_LOGGED = 5  # how many of a shard's checks its finishing log line names
+
+
+def describe_marker_timings(marker, slowest=SLOWEST_CHECKS_LOGGED):
+    """The lines a finished shard logs after its marker: its ``slowest`` checks, by the seconds they ran (a check the budget cut off
+    says so), and the HTTP 429 answers its instance received while it ran, by API host. Empty when the marker has neither."""
+    lines = []
+    seconds = marker.get("check_seconds") or {}
+    if seconds:
+        cut_off = set(marker.get("unfinished_checks") or ())
+        top = sorted(seconds.items(), key=lambda item: (-item[1], item[0]))[:slowest]
+        lines.append("slowest checks: " + ", ".join(f"{name} {value:g} s{' (cut off)' if name in cut_off else ''}" for name, value in top))
+    limited = marker.get("rate_limited") or {}
+    if limited:
+        lines.append("rate limited (HTTP 429 answers): " + ", ".join(f"{service} {count}" for service, count in limited.items()))
+    return lines
 
 
 def not_checked_message(manifest, shard_id, reason):
@@ -333,7 +358,7 @@ class FanOut:
             # A retry starts clean: whatever a previous attempt wrote is replaced, never duplicated.
             self.store.cleanup_intermediate(job_id, shard_id=shard_id)
             sink = ShardSink(self.store, job_id, shard_id)
-            started = self.clock()
+            started, rate_limited_before = self.clock(), rate_limits.snapshot()
             marker = {"shard_id": shard_id, "attempt": attempt, "projects": len(manifest["shards"][shard_id])}
             try:
                 plan = self._plan_for(manifest, shard_id)
@@ -341,7 +366,8 @@ class FanOut:
                 summary = run_check_plan(plan, job_id, sink=sink, time_budget_seconds=self.settings.shard_time_budget_seconds,
                                          clock=self.clock, subject=subject)
                 marker.update(status=TIMED_OUT if summary["unfinished"] else SUCCESS, checks=summary["checks"],
-                              failed_checks=summary["failed"], unfinished_checks=summary["unfinished"])
+                              failed_checks=summary["failed"], unfinished_checks=summary["unfinished"],
+                              check_seconds=summary["check_seconds"])
             except Exception as e:
                 print(f"[{job_id}] Shard {shard_id} failed on attempt {attempt}: {e}")
                 traceback.print_exc()
@@ -352,11 +378,15 @@ class FanOut:
                 message = not_checked_message(manifest, shard_id, f"failed after {attempt} attempts. Last error: {e}")
                 for name in names:
                     record_error(sink, job_id, name, message)
-                marker.update(status=FAILED, error=str(e), checks=len(names), failed_checks=len(names), unfinished_checks=[])
+                marker.update(status=FAILED, error=str(e), checks=len(names), failed_checks=len(names), unfinished_checks=[], check_seconds={})
+            sink.close()  # a check still running past the budget must not write beside the marker
+            marker["rate_limited"] = rate_limits.since(rate_limited_before)  # this instance's 429 answers while the shard ran
             marker["elapsed_seconds"] = round(self.clock() - started, 1)
             marker["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             self.store.write_marker(job_id, shard_id, marker)
             print(f"[{job_id}] Shard {shard_id} finished: {marker['status']} in {marker['elapsed_seconds']} s.")
+            for line in describe_marker_timings(marker):
+                print(f"[{job_id}] Shard {shard_id} {line}")
             return self._after_shard(manifest, scope_id, job_id, self.store.read_markers(job_id))
         except Exception as e:
             print(f"[{job_id}] CRITICAL ERROR in shard {shard_id}: {e}")

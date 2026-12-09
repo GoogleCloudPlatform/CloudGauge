@@ -30,8 +30,10 @@ Installed through ``app.services.gcp.install_provider``. It stands in for:
 Every API call goes through :meth:`SyntheticGcp.call`, which records it,
 raises for denied projects or an injected 429, then sleeps for a log-normal
 latency around ``latency_ms`` (scaled per API, and per page for list calls).
-The same request always gets the same data; only latency and injected errors
-are random.
+An injected 429 is also counted where the real provider counts one
+(``app.services.rate_limits``), under the API's host, so a shard's marker
+carries it. The same request always gets the same data; only latency and
+injected errors are random.
 """
 import json
 import logging
@@ -54,6 +56,7 @@ from googleapiclient.errors import HttpError
 
 from app.checks.cost import COST_RECOMMENDERS
 from app.checks.network import NETWORK_INSIGHT_TYPES
+from app.services import rate_limits
 from app.synthetic.world import (ADVISORY_TYPES, BEST_PRACTICES_CSV, GKE_CHANNEL_MINORS, GKE_MINORS, GKE_VERSIONS, HOST_PROJECT,
                                  INCIDENTS, ORG_ADVISORIES, ORG_IAM_RECOMMENDATION, PROJECT_ADVISORY, QUOTA_METRICS, REGIONS,
                                  SyntheticOrg, gke_version)
@@ -155,6 +158,14 @@ def _grpc_error(status, message):
     return core_exceptions.GoogleAPICallError(message)
 
 
+def _service_host(api):
+    """The host the real provider would count a 429 of ``api`` under: ``"compute"`` → ``compute.googleapis.com``, ``"asset"`` → ``cloudasset.googleapis.com``;
+    the two names that are not Google APIs (the policy table, a plain GET) stay as they are."""
+    if api in ("policy_table", "http"):
+        return api
+    return f"{'cloudasset' if api == 'asset' else api}.googleapis.com"
+
+
 def _project_of(resource_name):
     """The project ID in ``projects/<id>/...`` or ``//.../projects/<id>/...``, else ``None``."""
     parts = resource_name.split("/")
@@ -201,6 +212,7 @@ class SyntheticGcp:
                     raise self._error(style, 403, f"Permission denied on project {project_id} (synthetic)")
             if self.error_rate and self._random.random() < self.error_rate:
                 self.metrics.error(api, 429)
+                rate_limits.note(_service_host(api))
                 raise self._error(style, 429, f"Quota exceeded for {api}.{method} (synthetic)")
             if self.latency_ms > 0:
                 median = self.latency_ms / 1000.0 * API_LATENCY_SCALE.get(api, 1.0)

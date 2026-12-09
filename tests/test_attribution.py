@@ -6,14 +6,16 @@ reads them).
 import re
 from types import SimpleNamespace
 
+import grpc
 import pytest
 
 from app import config
 from app.config import VERSION, Settings
-from app.services import gcp, gemini, user_agent
+from app.services import gcp, gemini, rate_limits, user_agent
 from helpers import make_settings
 
 AGENT = f'cloud-solutions/cloudgauge-v{VERSION}'
+COUNTING = rate_limits.CountingHttpRequest  # every Discovery client's request builder (v20.1)
 TOKEN = re.compile(r'^cloud-solutions/[0-9A-Za-z._\-/]+(\s|$)')
 
 
@@ -77,7 +79,7 @@ def test_the_authorized_transport_sets_the_agent_on_every_request(attribution):
 def test_the_grpc_transport_factory_puts_the_agent_on_the_channel(attribution):
     """``client_info`` reaches a gRPC call's ``x-goog-api-client`` metadata only; the ``user-agent`` the API records is the channel's, so
     the factory creates the channel with the identifier as its primary user agent — and leaves the client's own endpoint and credentials
-    resolution to the client (it is called back with them)."""
+    resolution to the client (it is called back with them). The channel comes back wrapped in the 429 counter (test_rate_limits)."""
     made = {}
 
     class FakeTransport:
@@ -88,14 +90,17 @@ def test_the_grpc_transport_factory_puts_the_agent_on_the_channel(attribution):
         @staticmethod
         def create_channel(host, **kwargs):
             made['created'] = (host, kwargs)
-            return 'channel'
+            return grpc.insecure_channel('localhost:1')
     factory = user_agent.grpc_transport(FakeTransport)
     transport = factory(credentials='c', host='asset.example:443', client_info='info', always_use_jwt_access=True)
     assert isinstance(transport, FakeTransport) and made['init'] == {'credentials': 'c', 'host': 'asset.example:443', 'client_info': 'info', 'always_use_jwt_access': True}
-    assert made['channel'] == 'channel'
+    assert isinstance(made['channel'], grpc.Channel) and made['channel']._interceptor.service == 'asset.example'
     assert made['created'] == ('asset.example:443', {'credentials': 'c', 'options': [('grpc.max_send_message_length', -1), ('grpc.primary_user_agent', AGENT)]})
+    made['channel'].close()
     attribution(False)
-    assert user_agent.grpc_transport(FakeTransport) is None  # the client's default transport
+    user_agent.grpc_transport(FakeTransport)(credentials='c')  # still a factory: the channel counts 429 answers, without the identifier
+    assert made['created'] == ('asset.example:443', {'credentials': 'c', 'options': [('grpc.max_send_message_length', -1)]})
+    made['channel'].close()
 
 
 # --- the real provider ---
@@ -108,7 +113,7 @@ def libraries(monkeypatch):
     def recorder(name):
         def construct(*args, **kwargs):
             calls.setdefault(name, []).append((args, kwargs))
-            return SimpleNamespace(name=name, kwargs=kwargs)
+            return SimpleNamespace(name=name, kwargs=kwargs, status_code=200)
         return construct
     monkeypatch.setattr(gcp.discovery, 'build', recorder('discovery'))
     monkeypatch.setattr(gcp.storage, 'Client', recorder('storage'))
@@ -131,8 +136,8 @@ def test_the_real_provider_hands_the_identifier_to_every_sdk(attribution, librar
     provider.api_build('run', 'v1')  # no credentials (the worker-URL lookup's shape): nothing to wrap
     args, kwargs = libraries['discovery'][0]
     assert args == ('compute', 'v1') and 'credentials' not in kwargs and kwargs['http'].kind == 'authorized' and kwargs['http'].credentials is credentials
-    assert libraries['discovery'][1][1] == {'http': libraries['discovery'][1][1]['http'], 'static_discovery': False}  # the other arguments pass through
-    assert libraries['discovery'][2] == (('run', 'v1'), {})
+    assert libraries['discovery'][1][1] == {'http': libraries['discovery'][1][1]['http'], 'static_discovery': False, 'requestBuilder': COUNTING}  # the other arguments pass through
+    assert libraries['discovery'][2] == (('run', 'v1'), {'requestBuilder': COUNTING})
     assert all(not ('http' in kwargs and 'credentials' in kwargs) for _, kwargs in libraries['discovery'])  # never both
     provider.project_storage_client('p')
     provider.asset_client(credentials=credentials)
@@ -159,7 +164,7 @@ def test_the_real_provider_falls_back_cleanly_when_attribution_is_off(attributio
     provider = gcp.RealGcp()
     credentials = object()
     provider.api_build('compute', 'v1', credentials=credentials)
-    assert libraries['discovery'] == [(('compute', 'v1'), {'credentials': credentials})]  # credentials as before, no transport, no agent
+    assert libraries['discovery'] == [(('compute', 'v1'), {'credentials': credentials, 'requestBuilder': COUNTING})]  # credentials as before, no transport, no agent
     provider.project_storage_client('p')
     provider.asset_client(credentials=credentials)
     provider.osconfig_client()
@@ -168,7 +173,7 @@ def test_the_real_provider_falls_back_cleanly_when_attribution_is_off(attributio
     for name in ('storage', 'asset', 'osconfig', 'tasks'):
         assert all(kwargs['client_info'] is None for _, kwargs in libraries[name]), name  # the SDK's default agent
     for name in ('asset', 'osconfig', 'tasks'):
-        assert all(kwargs['transport'] is None for _, kwargs in libraries[name]), name  # the client's default transport
+        assert all(callable(kwargs['transport']) for _, kwargs in libraries[name]), name  # a factory still: its channel counts 429 answers, without the identifier (test_rate_limits)
     provider.http_get('https://servicehealth.googleapis.com/v1/x', timeout=30)
     assert libraries['requests'] == [(('https://servicehealth.googleapis.com/v1/x',), {'timeout': 30, 'headers': {}})]
 

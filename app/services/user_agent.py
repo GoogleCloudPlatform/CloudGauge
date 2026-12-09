@@ -28,7 +28,8 @@ One helper per SDK family, all read by ``app.services.gcp`` and ``app.services.g
   reaches the ``x-goog-api-client`` metadata only; the ``user-agent`` header of
   the calls — what the API front end records — is the channel's, so
 - :func:`grpc_transport` — the gRPC GAPIC clients: a transport factory whose
-  channel carries the identifier as its primary user agent (``transport=``).
+  channel carries the identifier as its primary user agent (``transport=``) —
+  and, attribution on or off, counts the API's 429 answers (``app.services.rate_limits``).
 - :func:`authorized_http` — ``google-api-python-client`` Discovery services: the
   authorized ``httplib2`` transport with the agent set (``discovery.build`` takes
   ``http`` *or* ``credentials``, never both).
@@ -43,6 +44,7 @@ from google.api_core.gapic_v1.client_info import ClientInfo
 from googleapiclient import http as google_http
 
 from app.config import VERSION, get_settings
+from app.services import rate_limits
 
 # The identifier: the solution token Google's API analytics key on, the release behind it. A user-agent product token
 # may hold letters, digits, ``.``, ``_``, ``-`` and ``/`` and no space; the release ("18.8.1") already fits, the
@@ -75,13 +77,13 @@ def authorized_http(credentials):
 def grpc_transport(transport_class):
     """A ``transport=`` for a gRPC GAPIC client: the client calls it with its resolved endpoint, credentials and ``client_info``, and the
     transport's channel is created with the identifier as ``grpc.primary_user_agent`` — the start of the ``user-agent`` the API records
-    (``client_info`` alone reaches the ``x-goog-api-client`` metadata of a gRPC call). ``None`` when attribution is off: the client's default."""
-    if not attribution_enabled():
-        return None
-
+    (``client_info`` alone reaches the ``x-goog-api-client`` metadata of a gRPC call). With attribution off the channel is the client's
+    own, without the identifier. Either way it counts the API's 429 answers (``app.services.rate_limits``, v20.1)."""
     def channel(host, **kwargs):
-        options = list(kwargs.pop("options", None) or []) + [("grpc.primary_user_agent", USER_AGENT)]
-        return transport_class.create_channel(host, options=options, **kwargs)
+        options = list(kwargs.pop("options", None) or [])
+        if attribution_enabled():
+            options.append(("grpc.primary_user_agent", USER_AGENT))
+        return rate_limits.intercept_channel(transport_class.create_channel(host, options=options, **kwargs), host)
 
     def transport(**kwargs):
         return transport_class(channel=channel, **kwargs)
