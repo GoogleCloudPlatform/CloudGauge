@@ -32,7 +32,10 @@ the shards, an in-process queue plays Cloud Tasks (named tasks created once,
 ``--concurrency`` deliveries at a time, retries on failure), the shards run
 their checks, the last one triggers the aggregation, and the sweeper finds the
 job complete. The summary then adds the dispatch time, the median and longest
-shard, retries, the aggregation time, and the report's coverage line.
+shard, retries, the aggregation time, and the report's coverage line — and,
+from the shard markers (v20.1), how long each check of the scope shard ran, the
+slowest checks of the project shards, and the HTTP 429 answers the run saw
+(the injected ones, at ``--error-rate``), by API host.
 
 Examples::
 
@@ -70,8 +73,8 @@ from app.config import (  # noqa: E402
     DEFAULT_SCAN_MAX_CONCURRENT_SHARDS, DEFAULT_SHARD_TIME_BUDGET_SECONDS, DEFAULT_SYNTHETIC_DENIED_FRACTION,
     DEFAULT_SYNTHETIC_ERROR_RATE, DEFAULT_SYNTHETIC_LATENCY_MS, DEFAULT_SYNTHETIC_SEED, QUEUE_MAX_ATTEMPTS, Settings,
 )
-from app.fanout import AGGREGATE_PATH, SHARD_PATH, FanOut  # noqa: E402
-from app.services import gcp  # noqa: E402
+from app.fanout import AGGREGATE_PATH, SCOPE_SHARD, SHARD_PATH, FanOut  # noqa: E402
+from app.services import gcp, rate_limits  # noqa: E402
 from app.synthetic import SyntheticGcp, banner_for  # noqa: E402
 from app.synthetic.memory_store import memory_results_store  # noqa: E402
 from app.utils import configure_logging  # noqa: E402
@@ -194,6 +197,8 @@ def run_sharded(args, job, store, banner):
                         shard_time_budget_seconds=args.shard_budget_seconds, task_max_attempts=args.max_attempts)
     queue = LocalQueue(args.concurrency, args.max_attempts)
     fan = FanOut(settings, store, enqueue=queue.enqueue, task_exists=queue.task_exists, banner=banner)
+    markers = capture_markers(store)
+    rate_limited_before = rate_limits.snapshot()
     started = time.monotonic()
     ok = scan_job.execute_scan_job(job, store=store, banner=banner, fanout=fan)
     dispatch_seconds = time.monotonic() - started
@@ -214,7 +219,41 @@ def run_sharded(args, job, store, banner):
         "aggregation_attempts": len(aggregations),
         "aggregation_seconds": aggregations[-1]["seconds"] if aggregations else None,
         "sweeps": sum(1 for d in queue.deliveries if d["sweep"]),
+        **marker_tables(markers, rate_limits.since(rate_limited_before)),
         "deliveries": queue.deliveries,
+    }
+
+
+def capture_markers(store):
+    """Keeps every marker written to ``store`` (the aggregation deletes them); returns the ``{shard_id: marker}`` being filled."""
+    markers, write_marker = {}, store.write_marker
+
+    def capture(job_id, shard_id, marker, **kwargs):
+        markers[shard_id] = marker
+        return write_marker(job_id, shard_id, marker, **kwargs)
+    store.write_marker = capture
+    return markers
+
+
+def marker_tables(markers, rate_limited):
+    """What the markers say about time: the scope shard's checks by the seconds they ran and the project shards' checks by their
+    longest and median run; and ``rate_limited``, the run's HTTP 429 answers by API host. The markers' own ``rate_limited`` is not
+    summed: here every shard shares one process, so each one's figure counts the answers of the shards that ran beside it."""
+    scope = markers.get(SCOPE_SHARD) or {}
+    by_check = collections.defaultdict(list)
+    for shard_id, marker in markers.items():
+        if shard_id != SCOPE_SHARD:
+            for name, seconds in (marker.get("check_seconds") or {}).items():
+                by_check[name].append(seconds)
+    return {
+        "scope_shard": {
+            "status": scope.get("status"), "elapsed_seconds": scope.get("elapsed_seconds"),
+            "unfinished_checks": scope.get("unfinished_checks") or [],
+            "check_seconds": dict(sorted((scope.get("check_seconds") or {}).items(), key=lambda item: (-item[1], item[0]))),
+        },
+        "project_check_seconds": {name: {"max": max(values), "median": sorted(values)[len(values) // 2], "shards": len(values)}
+                                  for name, values in sorted(by_check.items(), key=lambda item: (-max(item[1]), item[0]))},
+        "rate_limited": dict(rate_limited),
     }
 
 
@@ -291,6 +330,7 @@ def print_summary(result):
               f"{sharding['failed_shards']} failed for good, aggregation {sharding['aggregation_seconds']}s "
               f"({sharding['aggregation_attempts']} attempt(s)), {sharding['sweeps']} sweep(s)")
         print("  (peak RSS is this one process running every concurrent shard; in Cloud Run each shard is its own request)")
+        print_marker_tables(sharding)
     print(f"API calls: {api['total_calls']:,} ({result['api_calls_per_project']} per project), "
           f"simulated wait {api['simulated_wait_seconds']:,}s, max in flight {api['max_in_flight']}")
     print("  by API:    " + ", ".join(f"{k} {v:,}" for k, v in api["by_api"].items()))
@@ -307,6 +347,29 @@ def print_summary(result):
         print(f"  checks in error: {report['error_checks']}")
     print(f"  files: {report['files']}")
     print("=" * 72)
+
+
+def print_marker_tables(sharding, scope_rows=15, project_rows=10):
+    """The shard markers' tables (:func:`marker_tables`): the scope shard's checks by seconds, the project shards' slowest, the 429s."""
+    scope = sharding.get("scope_shard") or {}
+    seconds = scope.get("check_seconds") or {}
+    if seconds:
+        cut_off = set(scope.get("unfinished_checks") or ())
+        print(f"Scope shard: {scope.get('status')} in {scope.get('elapsed_seconds')}s, {len(seconds)} checks timed"
+              + (f", {len(cut_off)} cut off by the budget" if cut_off else ""))
+        for name, value in list(seconds.items())[:scope_rows]:
+            print(f"  {value:8.1f} s  {name}{'  (cut off)' if name in cut_off else ''}")
+        if len(seconds) > scope_rows:
+            rest = list(seconds.values())[scope_rows:]
+            print(f"  {'':8}    ... and {len(rest)} more, {rest[0]:.1f} s or less each")
+    project = sharding.get("project_check_seconds") or {}
+    if project:
+        shards = max(stats["shards"] for stats in project.values())
+        print(f"Project shards: slowest checks over {shards} shards (longest run / median run)")
+        for name, stats in list(project.items())[:project_rows]:
+            print(f"  {stats['max']:8.1f} s / {stats['median']:6.1f} s  {name}")
+    rate_limited = sharding.get("rate_limited") or {}
+    print("Rate limited (HTTP 429 answers in this run): " + (", ".join(f"{k} {v:,}" for k, v in rate_limited.items()) or "none"))
 
 
 def main(argv=None):

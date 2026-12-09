@@ -432,14 +432,31 @@ class ShardSink:
     """A shard's view of the store: findings and org policies land under the shard's prefix.
 
     Checks only call ``write_finding`` and ``write_org_policies``, so this is
-    all a shard needs to pass as ``sink``.
+    all a shard needs to pass as ``sink``. ``close`` (v20.1) ends the shard's
+    writes: a check that outlives the time budget keeps running in the
+    background, and what it writes after the marker would otherwise land in a
+    prefix the aggregation has read, or already deleted.
     """
 
     def __init__(self, store, job_id, shard_id):
         self.store, self.job_id, self.shard_id = store, job_id, shard_id
+        self.closed = False
+        self.dropped = 0  # writes refused after close
+
+    def close(self):
+        """Refuses every later write (logged and counted in ``dropped``)."""
+        self.closed = True
+
+    def _open(self, what):
+        if self.closed:
+            self.dropped += 1
+            logging.warning(f"[{self.job_id}] Shard {self.shard_id} has finished; dropping {what} written after its marker.")
+        return not self.closed
 
     def write_finding(self, job_id, check_name, finding_data):
-        self.store.write_finding(job_id, check_name, finding_data, shard_id=self.shard_id)
+        if self._open(f"finding {check_name}"):
+            self.store.write_finding(job_id, check_name, finding_data, shard_id=self.shard_id)
 
     def write_org_policies(self, job_id, best_practices, current_policies):
-        self.store.write_org_policies(job_id, best_practices, current_policies, shard_id=self.shard_id)
+        if self._open("organization policies"):
+            self.store.write_org_policies(job_id, best_practices, current_policies, shard_id=self.shard_id)

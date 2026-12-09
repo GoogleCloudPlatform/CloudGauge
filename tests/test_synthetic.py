@@ -441,11 +441,19 @@ def test_offline_harness_runs_a_sharded_scan(gcp, tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'RESULT: ok (status=completed)' in out and 'Sharded: 4 shards of 3, 2 at a time' in out
     assert 'coverage: 7 of 7 projects · organization-level checks completed' in out
+    assert 'Scope shard: success in ' in out and ' checks timed' in out and 'Project shards: slowest checks over 3 shards (longest run / median run)' in out
+    assert 'Rate limited (HTTP 429 answers in this run): none' in out
     result = json.loads(json_path.read_text())
     sharding = result['sharding']
     assert (sharding['shards'], sharding['shard_attempts'], sharding['shard_retries'], sharding['failed_shards']) == (4, 4, 0, 0)
     assert sharding['aggregation_attempts'] == 1 and sharding['sweeps'] == 1 and sharding['dispatch_seconds'] >= 0
     assert [d['path'] for d in sharding['deliveries']][-2:] == ['/run-aggregation', '/sweep']
+    scope = sharding['scope_shard']
+    assert scope['status'] == 'success' and scope['unfinished_checks'] == [] and len(scope['check_seconds']) == 48  # every scope-level check, timed
+    assert list(scope['check_seconds'].values()) == sorted(scope['check_seconds'].values(), reverse=True)  # slowest first
+    project = sharding['project_check_seconds']
+    assert len(project) == 35 and all(stats['shards'] == 3 and stats['max'] >= stats['median'] >= 0 for stats in project.values())
+    assert sharding['rate_limited'] == {}  # no --error-rate: nothing injected
     assert result['report']['error_checks'] == [] and result['results_bucket']['deletes'] > 50  # the shards' files were cleaned up
     sharded = (tmp_path / 'organization-7-seed42-shards3.csv').read_text()
     assert synthetic_scan.main(['--projects', '7', '--latency-ms', '0', '--quiet', '--output-dir', str(tmp_path)]) == 0

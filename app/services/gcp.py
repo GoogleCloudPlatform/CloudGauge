@@ -43,6 +43,11 @@ authorized transport with the agent set (``discovery.build`` takes ``http`` or
 ``credentials``, never both), the ``google-cloud-*`` clients through
 ``client_info`` — and, for the gRPC ones, a transport whose channel carries it
 as its primary user agent — the one plain ``requests`` call through its headers.
+
+v20.1: every client the real provider builds also counts the HTTP 429 answers it
+receives, by API host (``app.services.rate_limits``): the Discovery services
+through their ``requestBuilder``, the gRPC ones through a channel interceptor, the
+``requests`` call through its response status.
 """
 import pathlib
 import threading
@@ -56,7 +61,7 @@ from google.cloud.recommender_v1.services.recommender.transports.grpc import Rec
 from google.cloud.tasks_v2.services.cloud_tasks.transports.grpc import CloudTasksGrpcTransport
 from googleapiclient import discovery
 
-from app.services import user_agent
+from app.services import rate_limits, user_agent
 
 _client_lock = threading.Lock()
 _storage_client = None
@@ -72,12 +77,14 @@ class RealGcp:
         return google.auth.default(scopes=scopes, **kwargs)
 
     def api_build(self, serviceName, version, **kwargs):
-        """``discovery.build`` with the client identifier: ``credentials`` become an authorized transport carrying it (``http=``);
-        without credentials, or with attribution off, the call is passed through as given."""
+        """``discovery.build`` with the client identifier and the 429 counter: ``credentials`` become an authorized transport carrying
+        the identifier (``http=``); without credentials, or with attribution off, the call is passed through as given. Either way the
+        client's requests count their 429 answers (``requestBuilder=``)."""
         http = user_agent.authorized_http(kwargs.get("credentials"))
         if http is not None:
             kwargs = {key: value for key, value in kwargs.items() if key != "credentials"}
-            return discovery.build(serviceName, version, http=http, **kwargs)
+            kwargs["http"] = http
+        kwargs.setdefault("requestBuilder", rate_limits.CountingHttpRequest)
         return discovery.build(serviceName, version, **kwargs)
 
     def project_storage_client(self, project_id):
@@ -93,10 +100,12 @@ class RealGcp:
         return osconfig_v1.OsConfigZonalServiceClient(client_info=user_agent.client_info(), transport=user_agent.grpc_transport(OsConfigZonalServiceGrpcTransport))
 
     def http_get(self, url, **kwargs):
-        """``requests.get``; a call to a Google API carries the client identifier (the policy table's GitHub URL does not)."""
+        """``requests.get``; a call to a Google API carries the client identifier (the policy table's GitHub URL does not), and a 429 answer is counted."""
         if ".googleapis.com/" in str(url):
             kwargs = {**kwargs, "headers": user_agent.request_headers(kwargs.get("headers"))}
-        return requests.get(url, **kwargs)
+        response = requests.get(url, **kwargs)
+        rate_limits.note_response(response.status_code, url)
+        return response
 
     def policy_table(self):
         """The policy table shipped with the release (v18.1): ``assets/gcp_best_practices.csv`` next to the ``app`` package."""

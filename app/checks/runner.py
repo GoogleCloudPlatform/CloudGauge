@@ -20,7 +20,9 @@ a ``ThreadPoolExecutor`` through ``run_check_plan``, which the sharded scan
 (``app.fanout``) also uses for one shard's plan. Checks write their findings
 through ``sink``. A check that raises is recorded as an ``ERROR_<name>`` finding
 and the scan continues; so is a check that hasn't finished when the optional
-time budget runs out.
+time budget runs out. Every check is timed from the moment it starts running
+(v20.1): the summary carries the seconds per check, and one log line names each
+check as it finishes.
 """
 import concurrent.futures
 import time
@@ -47,7 +49,7 @@ def record_error(sink, job_id, check_name, message):
 
 
 def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CHECK_RUNNER_MAX_WORKERS,
-                   time_budget_seconds=None, clock=time.monotonic, subject=None):
+                   time_budget_seconds=None, clock=time.monotonic, subject=None, label=None):
     """Runs the ``CheckSpec`` entries of ``plan`` concurrently and returns a summary.
 
     Args:
@@ -62,15 +64,33 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
         clock: Monotonic clock (tests).
         subject: What the plan covers, for the time-budget error row a user
             reads, e.g. ``"20 projects (p-001, ...)"``.
+        label: Names the plan in the per-check log lines (the sharded scan
+            passes the shard ID), so a scan's logs can be read per shard.
 
     Returns:
-        dict: ``{"checks", "completed", "failed", "unfinished": [names]}``.
+        dict: ``{"checks", "completed", "failed", "unfinished": [names], "check_seconds": {name: seconds}}``.
+        ``check_seconds`` holds every check that started: the time it ran, from
+        its start (not from its place in the queue) to its end — or, for one
+        still running when the budget ran out, to that moment. A check the
+        budget cancelled before it started is in ``unfinished`` only.
     """
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
     started = clock()
+    prefix = f"[{job_id}] {label}:" if label else f"[{job_id}]"
+    check_started, check_seconds = {}, {}  # name -> perf_counter() when it began running; name -> seconds it ran
+
+    def timed(name, func, args):
+        def run():
+            began = check_started[name] = time.perf_counter()
+            try:
+                return func(*args, sink=sink)
+            finally:
+                check_seconds[name] = round(time.perf_counter() - began, 1)
+        return run
+
     # This map directly links each running task (future) to its specific name and category.
     future_to_info = {
-        executor.submit(func, *args, sink=sink): {"category": category, "name": name}
+        executor.submit(timed(name, func, args)): {"category": category, "name": name}
         for category, name, func, args in plan
     }
     total_checks = len(future_to_info)
@@ -90,8 +110,9 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
             check_name = future_to_info[future]["name"]  # This will now ALWAYS be the specific name.
             try:
                 future.result()  # Call result to raise exceptions, but don't store return value
+                print(f"✔️ {prefix} Check '{check_name}' finished in {check_seconds.get(check_name, 0.0)} s.")
             except Exception as e:
-                print(f"❌ Check '{check_name}' failed critically: {e}")
+                print(f"❌ {prefix} Check '{check_name}' failed critically after {check_seconds.get(check_name, 0.0)} s: {e}")
                 failed += 1
                 # Optionally write an error finding to a temp file
                 record_error(sink, job_id, check_name, str(e))
@@ -108,12 +129,16 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
             future.cancel()
             check_name = future_to_info[future]["name"]
             unfinished.append(check_name)
-            print(f"⏱️ Check '{check_name}' did not finish within the {time_budget_seconds:.0f} s budget.")
+            if check_name in check_started and check_name not in check_seconds:  # still running: its time so far
+                check_seconds[check_name] = round(time.perf_counter() - check_started[check_name], 1)
+            print(f"⏱️ {prefix} Check '{check_name}' did not finish within the {time_budget_seconds:.0f} s budget"
+                  + (f" (running for {check_seconds[check_name]} s)." if check_name in check_seconds else " (never started)."))
             record_error(sink, job_id, check_name,
                          f"Check did not finish within the time budget of {time_budget_seconds:.0f} seconds{for_whom}.")
     # Don't block on checks that are still running after a timeout: the caller must answer Cloud Tasks.
     executor.shutdown(wait=not timed_out, cancel_futures=True)
-    return {"checks": total_checks, "completed": completed_checks, "failed": failed, "unfinished": sorted(unfinished)}
+    return {"checks": total_checks, "completed": completed_checks, "failed": failed, "unfinished": sorted(unfinished),
+            "check_seconds": dict(check_seconds)}  # a copy: a check past the budget still writes its time when it ends
 
 
 def run_all_checks(scope, scope_id, job_id, progress_callback=None, *, sink, max_workers=CHECK_RUNNER_MAX_WORKERS, projects=None):
