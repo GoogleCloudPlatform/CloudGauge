@@ -49,7 +49,7 @@ def record_error(sink, job_id, check_name, message):
 
 
 def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CHECK_RUNNER_MAX_WORKERS,
-                   time_budget_seconds=None, clock=time.monotonic, subject=None):
+                   time_budget_seconds=None, clock=time.monotonic, subject=None, label=None):
     """Runs the ``CheckSpec`` entries of ``plan`` concurrently and returns a summary.
 
     Args:
@@ -64,6 +64,8 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
         clock: Monotonic clock (tests).
         subject: What the plan covers, for the time-budget error row a user
             reads, e.g. ``"20 projects (p-001, ...)"``.
+        label: Names the plan in the per-check log lines (the sharded scan
+            passes the shard ID), so a scan's logs can be read per shard.
 
     Returns:
         dict: ``{"checks", "completed", "failed", "unfinished": [names], "check_seconds": {name: seconds}}``.
@@ -74,6 +76,7 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
     """
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
     started = clock()
+    prefix = f"[{job_id}] {label}:" if label else f"[{job_id}]"
     check_started, check_seconds = {}, {}  # name -> perf_counter() when it began running; name -> seconds it ran
 
     def timed(name, func, args):
@@ -107,9 +110,9 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
             check_name = future_to_info[future]["name"]  # This will now ALWAYS be the specific name.
             try:
                 future.result()  # Call result to raise exceptions, but don't store return value
-                print(f"✔️ [{job_id}] Check '{check_name}' finished in {check_seconds.get(check_name, 0.0)} s.")
+                print(f"✔️ {prefix} Check '{check_name}' finished in {check_seconds.get(check_name, 0.0)} s.")
             except Exception as e:
-                print(f"❌ Check '{check_name}' failed critically after {check_seconds.get(check_name, 0.0)} s: {e}")
+                print(f"❌ {prefix} Check '{check_name}' failed critically after {check_seconds.get(check_name, 0.0)} s: {e}")
                 failed += 1
                 # Optionally write an error finding to a temp file
                 record_error(sink, job_id, check_name, str(e))
@@ -128,7 +131,7 @@ def run_check_plan(plan, job_id, *, sink, progress_callback=None, max_workers=CH
             unfinished.append(check_name)
             if check_name in check_started and check_name not in check_seconds:  # still running: its time so far
                 check_seconds[check_name] = round(time.perf_counter() - check_started[check_name], 1)
-            print(f"⏱️ Check '{check_name}' did not finish within the {time_budget_seconds:.0f} s budget"
+            print(f"⏱️ {prefix} Check '{check_name}' did not finish within the {time_budget_seconds:.0f} s budget"
                   + (f" (running for {check_seconds[check_name]} s)." if check_name in check_seconds else " (never started)."))
             record_error(sink, job_id, check_name,
                          f"Check did not finish within the time budget of {time_budget_seconds:.0f} seconds{for_whom}.")

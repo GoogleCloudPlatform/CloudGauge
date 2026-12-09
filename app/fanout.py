@@ -364,7 +364,7 @@ class FanOut:
                 plan = self._plan_for(manifest, shard_id)
                 subject = None if shard_id == SCOPE_SHARD else describe_projects(manifest["shards"][shard_id])
                 summary = run_check_plan(plan, job_id, sink=sink, time_budget_seconds=self.settings.shard_time_budget_seconds,
-                                         clock=self.clock, subject=subject)
+                                         clock=self.clock, subject=subject, label=f"Shard {shard_id}")
                 marker.update(status=TIMED_OUT if summary["unfinished"] else SUCCESS, checks=summary["checks"],
                               failed_checks=summary["failed"], unfinished_checks=summary["unfinished"],
                               check_seconds=summary["check_seconds"])

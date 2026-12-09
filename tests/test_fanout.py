@@ -332,7 +332,12 @@ def test_run_check_plan_without_a_budget_waits_for_everything(capsys):
     assert summary == {'checks': 4, 'completed': 4, 'failed': 1, 'unfinished': []}
     assert set(seconds) == {'A', 'B'} and seconds['A'] >= 0.0 and seconds['B'] >= 0.0  # finished and failed checks alike
     out = capsys.readouterr().out
-    assert out.count(f"✔️ [{JOB}] Check 'A' finished in ") == 3 and "Check 'B' failed critically after " in out
+    assert out.count(f"✔️ [{JOB}] Check 'A' finished in ") == 3 and f"❌ [{JOB}] Check 'B' failed critically after " in out
+
+
+def test_run_check_plan_labels_its_log_lines_for_a_shard(capsys):
+    runner.run_check_plan([CheckSpec('c', 'A', lambda *a, sink: None, ())], JOB, sink=RecordingSink(), label='Shard scope')
+    assert f"✔️ [{JOB}] Shard scope: Check 'A' finished in " in capsys.readouterr().out
 
 
 # --- Dispatch ---
@@ -512,8 +517,8 @@ def test_shard_of_a_finished_or_unknown_job(store, queue, monkeypatch):
 def test_shard_time_budget_is_passed_to_the_runner(store, queue, monkeypatch, capsys):
     seen = {}
 
-    def run_check_plan(plan, job_id, *, sink, time_budget_seconds=None, clock=None, **kwargs):
-        seen['budget'], seen['sink'] = time_budget_seconds, sink
+    def run_check_plan(plan, job_id, *, sink, time_budget_seconds=None, clock=None, label=None, **kwargs):
+        seen['budget'], seen['sink'], seen['label'] = time_budget_seconds, sink, label
         rate_limits.note('compute.googleapis.com')  # a 429 answer while the shard runs
         return {'checks': len(plan), 'completed': len(plan) - 1, 'failed': 0, 'unfinished': ['Open Firewall Rules'],
                 'check_seconds': {'Open Firewall Rules': 599.5, 'Quick': 0.2}}
@@ -524,7 +529,7 @@ def test_shard_time_budget_is_passed_to_the_runner(store, queue, monkeypatch, ca
     fan = make_fanout(store, queue, SHARD_TIME_BUDGET_SECONDS='600')
     fan.dispatch('organization', SCOPE_ID, JOB, projects(3))
     assert fan.run_shard({**BODY, 'shard_id': 'shard-001'}) is True
-    assert seen['budget'] == 600
+    assert seen['budget'] == 600 and seen['label'] == 'Shard shard-001'
     marker = store.read_markers(JOB)['shard-001']
     assert marker['status'] == 'timed_out' and marker['unfinished_checks'] == ['Open Firewall Rules']
     assert marker['check_seconds'] == {'Open Firewall Rules': 599.5, 'Quick': 0.2} and marker['rate_limited'] == {'compute.googleapis.com': 1}
