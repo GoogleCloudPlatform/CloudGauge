@@ -24,17 +24,16 @@ clusters; Pub/Sub topics and their IAM — ``roles/cloudasset.viewer``):
   no publisher role (Investigation); a policy with an MQL condition (Informational — MQL is deprecated in
   favour of PromQL). *Monitoring Alert Coverage* says whether a project has alert policies at all; this
   record asks whether the ones it has reach anybody.
-- **Synthetic and SLO Coverage** (Reliability, scope-level with per-project reads): an external load balancer
+- **Synthetic and SLO Coverage** (Reliability, per project since v20.1 — ADR-063; scope-level with per-project reads before): an external load balancer
   with no uptime check targeting its address — or any hostname, which the scanner cannot resolve — in its
   project (Investigation); an uptime check with no enabled alert policy on it (Investigation); an SLO with
   no burn-rate alert (Investigation); a project running external load balancers, Cloud Run services or GKE
   clusters with no SLO at all (Informational). The Monitoring reads are made in the projects that run one of
-  those; uptime checks and SLOs kept in a metrics scoping project are not seen.
+  those (each project's inventory listing says which); uptime checks and SLOs kept in a metrics scoping project are not seen.
 """
 import logging
 import re
 
-from app.checks.data_governance import project_ids_by_number
 from app.checks.gke_operations import ACTION_REQUIRED, INFORMATIONAL, INVESTIGATION, write_rows
 from app.checks.network_edge import is_external, list_assets
 from app.checks.not_checked import NotChecked
@@ -334,34 +333,36 @@ def synthetic_rows(project_id, facts, checks, slos_by_service, policies):
     return rows
 
 
-def check_synthetic_coverage(scope, scope_id, job_id, *, sink):
-    """Writes *Synthetic and SLO Coverage* (module docstring): one listing of the scope's external load balancers, Cloud Run services and
-    GKE clusters; uptime checks, services, SLOs and alert policies from the Monitoring API of each project that runs one of them."""
-    print(f"🛰️  [{job_id}] Checking {SYNTHETIC_CHECK} under {scope} {scope_id}...")
-    parent = f"{scope}s/{scope_id}"
+def check_synthetic_coverage(scope, scope_id, job_id, projects, *, sink):
+    """Writes *Synthetic and SLO Coverage* (module docstring) for ``projects``: each project's external load balancers, Cloud Run services
+    and GKE clusters from its inventory listing; uptime checks, services, SLOs and alert policies from the Monitoring API of each project
+    that runs one of them.
+
+    A project-level check since v20.1 (ADR-063): it listed the whole scope once and then read the Monitoring API project by project —
+    the scope shard's second-longest pole, at about 0.6 s a project. The inventory names some resources by project number; the
+    project's own number says they are its (one project search under the scope did before)."""
+    print(f"🛰️  [{job_id}] Checking {SYNTHETIC_CHECK} in {len(projects)} projects under {scope} {scope_id}...")
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        facts_by_project = workload_facts(list_assets(asset_client, parent, list(SYNTHETIC_TYPES)))
     except Exception as e:
-        logging.error(f"[{job_id}] {SYNTHETIC_CHECK}: could not list under {parent}: {e}")
+        logging.error(f"[{job_id}] {SYNTHETIC_CHECK}: no Asset Inventory client for {scope}s/{scope_id}: {e}")
         sink.write_finding(job_id, SYNTHETIC_CHECK.replace(" ", "_"), {"Check": SYNTHETIC_CHECK, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    skipped = NotChecked(SYNTHETIC_CHECK)
-    if any(p.isdigit() for p in facts_by_project):  # the inventory names some resources by project number; the report names projects by ID
+    skipped, rows = NotChecked(SYNTHETIC_CHECK), []
+    for project in projects:
+        project_id = project["projectId"]
         try:
-            ids = project_ids_by_number(asset_client, parent)
-            renamed = {}
-            for number, facts in facts_by_project.items():
-                target = renamed.setdefault(ids.get(number, number), {"lbs": [], "services": [], "clusters": []})
-                for key in target:
-                    target[key] += facts[key]
-            facts_by_project = renamed
+            listed = workload_facts(list_assets(asset_client, f"projects/{project_id}", list(SYNTHETIC_TYPES)))
         except Exception as e:
-            skipped.add(parent, e, detail="project names: the project search failed; the projects named by number stay so")
-    rows = []
-    for project_id in sorted(facts_by_project):
-        facts = facts_by_project[project_id]
+            skipped.add(project_id, e, detail="the inventory listing failed; the project's workloads were not judged")
+            continue
+        facts = {"lbs": [], "services": [], "clusters": []}
+        for found in listed.values():  # under one project's listing everything is the project's, named by its ID or its number
+            for key in facts:
+                facts[key] += found[key]
+        if not any(facts.values()):
+            continue
         try:
             monitoring = gcp.api_build("monitoring", "v3", credentials=credentials)
             checks = list_uptime_checks(monitoring, project_id)
