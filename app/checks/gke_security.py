@@ -51,6 +51,7 @@ from google.cloud import asset_v1
 from app.checks.not_checked import NotChecked
 from app.config import SCOPES
 from app.services import gcp
+from app.utils import call_api_with_backoff
 
 CREDENTIAL_EXPOSURE_CHECK = "GKE Credential Exposure"
 CONTROL_PLANE_CHECK = "GKE Control Plane Exposure"
@@ -375,6 +376,18 @@ def account_roles(asset_client, parent, account):
             if member in list(getattr(binding, "members", None) or []):
                 roles.add(getattr(binding, "role", ""))
     return roles
+
+
+def roles_of(asset_client, parent, account, skipped, detail="roles of {account}: the IAM search failed"):
+    """:func:`account_roles` with the backoff on a 429 (v20.1: the per-project checks search from twenty-five shards at a time), or
+    ``None`` when the search failed for good — noted under ``skipped`` (a ``NotChecked``) against ``parent`` with ``detail``."""
+    failed = []
+
+    def note(error):
+        failed.append(error)
+        skipped.add(parent, error, detail=detail.format(account=account))
+    roles = call_api_with_backoff(lambda: account_roles(asset_client, parent, account), context_message=f"roles of {account}", on_error=note)
+    return None if failed else roles
 
 
 def _write_rows(sink, job_id, check, rows, all_clear):
