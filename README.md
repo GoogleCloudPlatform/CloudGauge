@@ -79,7 +79,7 @@ Run the same `tools/deploy.sh` command again (`SKIP_SETUP=1` saves a minute), or
 
 ## Scale
 
-A scope with more than `SCAN_SHARD_SIZE` projects (20) runs as parallel shards with automatic fan-in and a report that is the one a single task would have written: 1,000 projects in about 16 minutes at the default concurrency, 10,000 in under three hours — the sizing table and the knobs are in [docs/architecture.md › Scaling to Large Organizations](docs/architecture.md#scaling-to-large-organizations). `tools/synthetic_scan.py` rehearses the whole flow offline against a generated organization of any size, and the same image deploys as a synthetic load test: [docs/operations.md › Load Testing with a Synthetic Organization](docs/operations.md#load-testing-with-a-synthetic-organization).
+A scope with more than `SCAN_SHARD_SIZE` projects (20) runs as parallel shards with automatic fan-in and a report that is the one a single task would have written: 1,000 projects in about 15 minutes at the default concurrency, 10,000 in about two hours — the sizing table and the knobs are in [docs/architecture.md › Scaling to Large Organizations](docs/architecture.md#scaling-to-large-organizations). `tools/synthetic_scan.py` rehearses the whole flow offline against a generated organization of any size, and the same image deploys as a synthetic load test: [docs/operations.md › Load Testing with a Synthetic Organization](docs/operations.md#load-testing-with-a-synthetic-organization).
 
 ## Documentation
 
