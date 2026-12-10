@@ -393,7 +393,7 @@ def test_runner_runs_the_scope_level_checks_when_there_is_no_project(scope, scop
                    'Service Account Privileges',  # v18.5: identity hygiene (two records); VM Service Accounts ran here until v20.1
                    'Cloud Armor Policy Content', 'Container Scanning Enabled',  # v18.6: serverless and edge exposure (two records for the first); Serverless Exposure ran here until v20.1 (ADR-063)
                    'Folder Primitive Roles', 'Secret Access Scope',  # v18.7: the folders under the scope; the secrets (two records)
-                   'Spend Briefing', 'Serverless Cost Hygiene',  # v18.8: the billing export under the scope's ancestry (two records); the workloads and connectors
+                   'Spend Briefing',  # v18.8: the billing export under the scope's ancestry (two records); Serverless Cost Hygiene ran here until v20.1
                    'Audit Log Pipeline', 'Duplicate Log Routing',  # v18.9: the scope's sinks; the aggregated sinks under it (Synthetic and SLO Coverage ran here until v20.1)
                    'SCC Active Findings', 'Exposed Privileged VMs',  # v19: SCC's findings under the scope; the instances, firewall rules and policies
                    'Platform Footprint',  # v19.1: the inventory under the scope (the two detection records read per project; the SA one has a scope half below)
@@ -402,7 +402,7 @@ def test_runner_runs_the_scope_level_checks_when_there_is_no_project(scope, scop
     split_halves = ['Privileged Grants', 'Custom Roles With IAM Powers']  # v18.7: the scope halves of the two split checks, in every scope
     sa_half = ['Service Account Activity Signals']  # v19.1: the organization's or folder's own Admin Activity entries — a project scan has no scope half
     if scope == 'organization':
-        assert ran[:36] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
+        assert ran[:35] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
     elif scope == 'folder':
         assert ran == scope_level + ['Open Firewall Rules', 'IAM Least Privilege'] + split_halves + sa_half  # the split halves: firewall policies (v18.3), the folder's IAM recommendations
     else:
