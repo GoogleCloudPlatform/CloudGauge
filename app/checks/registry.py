@@ -226,9 +226,9 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
         CheckSpec("Reliability & Resilience", ALLOYDB_CHECK, check_alloydb_posture, (scope, scope_id, job_id)),
         CheckSpec("Security & Identity", KMS_CHECK, check_kms_keys, (scope, scope_id, job_id)),
         CheckSpec("Security & Identity", API_KEYS_CHECK, check_api_keys, (scope, scope_id, job_id)),
-        # v18.5: VM hardening & identities — VM Service Accounts + VM Hardening from one listing of the scope's instances and compute projects,
+        # v18.5: VM hardening & identities — VM Service Accounts + VM Hardening from the inventory of each project (one listing of the scope's until v20.1),
         # Service Account Privileges + External Principals from one listing of the IAM policies under the scope, Unused Service Accounts per project
-        CheckSpec("Security & Identity", VM_SA_CHECK, check_vm_posture, (scope, scope_id, job_id)),
+        CheckSpec("Security & Identity", VM_SA_CHECK, check_vm_posture, (scope, scope_id, job_id, all_projects)),  # v20.1: per project (ADR-063)
         CheckSpec("Security & Identity", SA_PRIVILEGES_CHECK, check_identity_hygiene, (scope, scope_id, job_id)),
         CheckSpec("Security & Identity", UNUSED_SA_CHECK, check_unused_service_accounts, (scope_id, all_projects, job_id)),
         # v18.6: serverless and edge exposure — Serverless Exposure + Serverless Service Accounts from the inventory of each project (one listing of the
@@ -314,7 +314,7 @@ SCOPE_LEVEL_CHECKS = frozenset({
     UPGRADE_READINESS_CHECK,  # v18.2: two listings under the scope
     HYBRID_CHECK, EDGE_CHECK, DNS_CHECK, FLOW_LOGS_CHECK, PEERING_NAT_CHECK,  # v18.3: one listing each
     BIGQUERY_CHECK, SQL_FLAGS_CHECK, ALLOYDB_CHECK, KMS_CHECK, API_KEYS_CHECK,  # v18.4: one listing each
-    VM_SA_CHECK, SA_PRIVILEGES_CHECK,  # v18.5: one listing each (two records each: VM Hardening, External Principals)
+    SA_PRIVILEGES_CHECK,  # v18.5: one listing (two records: External Principals); VM Service Accounts went to the project shards in v20.1
     ARMOR_CHECK, SCANNING_CHECK,  # v18.6: one listing each (two records for the first: SSL Certificate Health); Serverless Exposure went to the project shards in v20.1
     FOLDER_ROLES_CHECK, SECRET_SCOPE_CHECK,  # v18.7: the folders under the scope; one IAM search + one resource search (two records: Secret Manager Posture)
     SPEND_BRIEFING, SERVERLESS_COST_CHECK,  # v18.8: two BigQuery queries under the scope's ancestry (two records: Spend Anomalies); one listing of the scope's workloads and connectors

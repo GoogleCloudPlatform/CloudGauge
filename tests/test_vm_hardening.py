@@ -142,16 +142,20 @@ def test_vm_hardening_instance_rows_for_serial_ip_forwarding_and_shielded():
 
 class Inventory:
     def __init__(self, assets=(), bindings=None, error=None, search_error=None):
-        self.assets, self.bindings, self.error, self.search_error, self.requests, self.queries = list(assets), bindings or {}, error, search_error, [], []
+        self.assets, self.bindings, self.error, self.search_error, self.requests, self.queries, self.scopes = list(assets), bindings or {}, error, search_error, [], [], []
 
     def list_assets(self, request):
         self.requests.append(request)
         if self.error:
             raise self.error
+        parent = str(request.get('parent') or '')
+        if parent.startswith('projects/'):  # v20.1: one listing per project
+            return [a for a in self.assets if a.name.split('/')[4] == parent.split('/', 1)[1]]
         return list(self.assets)
 
     def search_all_iam_policies(self, request):
         self.queries.append(request['query'])
+        self.scopes.append(request['scope'])
         if self.search_error:
             raise self.search_error
         email = request['query'].split('"')[1]
@@ -197,6 +201,7 @@ class Compute:
         return {'name': self.asked[-1], 'commonInstanceMetadata': {'items': [{'key': k, 'value': v} for k, v in self.metadata.get(self.asked[-1], {}).items()]}}
 
 
+PROJECTS = [{'projectId': PROJECT, 'projectNumber': NUMBER}]
 INVENTORY_INSTANCES = [instance('web-1'), instance('win-2', status='TERMINATED'), instance('app-3', account=f'app@{PROJECT}.iam.gserviceaccount.com', shielded={'enableSecureBoot': False, 'enableVtpm': True, 'enableIntegrityMonitoring': True}),
                        instance('gke-pool-4', labels={'goog-gke-node': ''}, ip_forward=True)]
 
@@ -208,14 +213,14 @@ def test_check_vm_posture_end_to_end(gcp, monkeypatch):
     monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(vh.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    vh.check_vm_posture('organization', '987654321', JOB, sink=sink)
+    vh.check_vm_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     records = sink.by_check()
     assert {name: record['Status'] for name, record in records.items()} == {'VM Service Accounts': AR, 'VM Hardening': IR}
     assert [(r['Instance'], r['Status']) for r in records['VM Service Accounts']['Finding']] == [('web-1', 'RUNNING'), ('win-2', 'TERMINATED')]
     assert records['VM Service Accounts']['Finding'][0]['Detail'].startswith('The account holds roles/editor on the project')
     assert [(r['Instance'], r['Issue']) for r in records['VM Hardening']['Finding']] == [('app-3', 'Secure Boot off.')]
-    assert inventory.requests == [{'parent': 'organizations/987654321', 'asset_types': vh.VM_TYPES, 'content_type': asset_v1.ContentType.RESOURCE}]
-    assert inventory.queries == [f'policy:"{DEFAULT}"'] and compute.asked == [PROJECT] and compute.listed == [PROJECT] and sink.not_checked() == []
+    assert inventory.requests == [{'parent': f'projects/{PROJECT}', 'asset_types': vh.VM_TYPES, 'content_type': asset_v1.ContentType.RESOURCE}]  # v20.1: per project
+    assert inventory.queries == [f'policy:"{DEFAULT}"'] and inventory.scopes == ['organizations/987654321'] and compute.asked == [PROJECT] and compute.listed == [PROJECT] and sink.not_checked() == []
     assert all('_status' not in r for record in records.values() for r in record['Finding'])
     # The API is the copy of record: web-1 moved to a dedicated account and win-2 was deleted since the inventory's snapshot; a new VM appeared;
     # the project turned OS Login off and holds a key the inventory never shows.
@@ -224,7 +229,7 @@ def test_check_vm_posture_end_to_end(gcp, monkeypatch):
     compute = Compute({PROJECT: {'enable-oslogin': 'FALSE', 'ssh-keys': 'ops:ssh-ed25519 AAAA ops@example.test'}}, instances=fresh)
     monkeypatch.setattr(vh.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    vh.check_vm_posture('organization', '987654321', JOB, sink=sink)
+    vh.check_vm_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     records = sink.by_check()
     assert [(r['Instance'], r['Issue']) for r in records['VM Service Accounts']['Finding']] == [('new-5', 'Default service account.')]
     assert [(r['Instance'], r['Issue']) for r in records['VM Hardening']['Finding']] == [
@@ -233,7 +238,7 @@ def test_check_vm_posture_end_to_end(gcp, monkeypatch):
     # The API reads failing: the inventory's copy serves, and Projects not checked says what that means.
     monkeypatch.setattr(vh.gcp, 'api_build', lambda *args, **kwargs: Compute({}, error=RuntimeError('403 compute.projects.get denied'), instances_error=RuntimeError('403 compute.instances.list denied')))
     sink = Sink()
-    vh.check_vm_posture('organization', '987654321', JOB, sink=sink)
+    vh.check_vm_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     assert [(r['Instance'], r['Issue']) for r in sink.by_check()['VM Hardening']['Finding']] == [('app-3', 'Secure Boot off.')]  # OS Login on, per the inventory
     assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [
         (PROJECT, "VM Hardening (project metadata: the Compute API read failed; the inventory's copy was used, which lags and omits ssh-keys)"),
@@ -243,21 +248,44 @@ def test_check_vm_posture_end_to_end(gcp, monkeypatch):
     inventory = Inventory(assets, search_error=RuntimeError('429 quota'))
     monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: inventory)
     sink = Sink()
-    vh.check_vm_posture('project', PROJECT, JOB, sink=sink)
+    vh.check_vm_posture('project', PROJECT, JOB, PROJECTS, sink=sink)
     assert sink.by_check()['VM Service Accounts']['Status'] == IR and 'could not be read' in sink.by_check()['VM Service Accounts']['Finding'][0]['Detail']
     assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [(f'projects/{PROJECT}', f'VM Service Accounts (roles of {DEFAULT}: the IAM search failed)')]
-    # Nothing in scope: two all-clear rows, no API read. A listing that fails: two Errors.
+    # Nothing in the projects: two all-clear rows, no API read. A project whose listing fails: noted under both records. No client at all: two Errors.
     compute = Compute({})
     monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: Inventory())
     monkeypatch.setattr(vh.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    vh.check_vm_posture('folder', '42', JOB, sink=sink)
+    vh.check_vm_posture('folder', '42', JOB, PROJECTS, sink=sink)
     assert {name: record['Finding'] for name, record in sink.by_check().items()} == {'VM Service Accounts': [{'Status': vh.VM_SA_ALL_CLEAR}], 'VM Hardening': [{'Status': vh.VM_HARDENING_ALL_CLEAR}]}
     assert compute.asked == [] and compute.listed == []
     monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: Inventory(error=RuntimeError('503 inventory unavailable')))
     sink = Sink()
-    vh.check_vm_posture('folder', '42', JOB, sink=sink)
+    vh.check_vm_posture('folder', '42', JOB, PROJECTS, sink=sink)
+    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'VM Service Accounts': C, 'VM Hardening': C}
+    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [(PROJECT, "VM Service Accounts (the inventory listing failed; the project's instances were not judged)"),
+                                                                             (PROJECT, "VM Hardening (the inventory listing failed; the project's instances were not judged)")]
+    monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: (_ for _ in ()).throw(RuntimeError('no credentials')))
+    sink = Sink()
+    vh.check_vm_posture('folder', '42', JOB, PROJECTS, sink=sink)
     assert {name: record['Status'] for name, record in sink.by_check().items()} == {'VM Service Accounts': 'Error', 'VM Hardening': 'Error'}
+
+
+def test_check_vm_posture_reads_each_project_of_a_shard(gcp, monkeypatch):
+    """v20.1: a project-level check — each project of the shard is listed on its own, and both records come out as one scan's would."""
+    other = 'stark-vm-dev'
+    inventory = Inventory([instance('web-1'), compute_project({'enable-oslogin': 'true'}), instance('dev-1', project=other, ip_forward=True), compute_project({}, project=other)],
+                          {DEFAULT: ['roles/editor']})
+    compute = Compute({PROJECT: {'enable-oslogin': 'true'}, other: {}}, instances=[instance('web-1'), instance('dev-1', project=other, ip_forward=True)])
+    monkeypatch.setattr(vh.gcp, 'asset_client', lambda credentials=None: inventory)
+    monkeypatch.setattr(vh.gcp, 'api_build', lambda *args, **kwargs: compute)
+    sink = Sink()
+    vh.check_vm_posture('organization', '987654321', JOB, [*PROJECTS, {'projectId': other, 'projectNumber': '208800000001'}], sink=sink)
+    records = sink.by_check()
+    assert [r['parent'] for r in inventory.requests] == [f'projects/{PROJECT}', f'projects/{other}'] and compute.asked == [other, PROJECT]  # the refresh, in project order
+    assert [(r['Project'], r['Instance']) for r in records['VM Service Accounts']['Finding']] == [(other, 'dev-1'), (PROJECT, 'web-1')]  # the refresh re-appends per project, in project order
+    assert [(r['Project'], r['Instance'], r['Issue']) for r in records['VM Hardening']['Finding']] == [(other, vh.PROJECT_ROW, 'OS Login off for the project.'), (other, 'dev-1', 'IP forwarding on.')]
+    assert sink.not_checked() == []
 
 
 def test_the_two_names_enter_the_changes_card_as_new_checks():

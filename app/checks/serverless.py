@@ -61,7 +61,7 @@ from google.cloud import asset_v1
 from app.checks.data_governance import PUBLIC_MEMBERS, PUBLIC_QUERY, project_ids_by_number, public_policy_rows
 from app.checks.edge_security import api_facts
 from app.checks.gke_operations import ACTION_REQUIRED, INVESTIGATION, write_rows
-from app.checks.gke_security import account_roles, privileged_roles
+from app.checks.gke_security import privileged_roles, roles_of
 from app.checks.network_edge import by_kind, is_external, key, list_assets, tail
 from app.checks.not_checked import NotChecked
 from app.checks.vm_hardening import is_default_account
@@ -457,17 +457,6 @@ def public_invokers_of(asset_client, workloads, skipped):
             on_error=lambda e: skipped.add(project_id, e, detail="public invokers: the IAM policy search failed; only the invoker-check setting and the API policies were read"))
         invokers.update(public_invokers(public_policy_rows(results)))
     return invokers
-
-
-def roles_of(asset_client, parent, email, sa_skipped):
-    """The roles ``email`` holds under ``parent`` (:func:`account_roles`, with the backoff), or ``None`` when the search failed — noted."""
-    failed = []
-
-    def note(error):
-        failed.append(error)
-        sa_skipped.add(parent, error, detail=f"roles of {email}: the IAM search failed")
-    roles = call_api_with_backoff(lambda: account_roles(asset_client, parent, email), context_message=f"roles of {email}", on_error=note)
-    return None if failed else roles
 
 
 def check_serverless_posture(scope, scope_id, job_id, projects, *, sink):

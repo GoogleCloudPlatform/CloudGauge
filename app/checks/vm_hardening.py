@@ -1,11 +1,11 @@
 """
 VM hardening & identities, the Compute half (v18.5).
 
-CIS §4 Level-1 items and the matching Security Health Analytics detectors. The
-scope's instances and compute projects come from Cloud Asset Inventory in one
-read (the search index first — v18.5's fresh reads), which says **which
-projects have VMs**; the facts the rules judge then come from the **Compute
-API** per such project (``instances.aggregatedList``, ``projects.get``): the
+CIS §4 Level-1 items and the matching Security Health Analytics detectors. Each
+project's instances and compute project come from Cloud Asset Inventory in one
+read per project (one read of the whole scope until v20.1, ADR-063 — the search
+index first, v18.5's fresh reads), which says **which projects have VMs**; the
+facts the rules judge then come from the **Compute API** per such project (``instances.aggregatedList``, ``projects.get``): the
 inventory reflects a *change* to an instance or to a project's metadata hours
 late on either read path, and omits the ``ssh-keys`` metadata item altogether
 (measured against the API) — and the project-wide-keys rule needs the keys. The
@@ -30,7 +30,7 @@ import logging
 import re
 
 from app.checks.gke_operations import ACTION_REQUIRED, INVESTIGATION, write_rows
-from app.checks.gke_security import CLOUD_PLATFORM_SCOPE, SCOPE_PREFIX, account_roles, privileged_roles
+from app.checks.gke_security import CLOUD_PLATFORM_SCOPE, SCOPE_PREFIX, privileged_roles, roles_of
 from app.checks.network_edge import by_kind, list_assets, tail
 from app.checks.not_checked import NotChecked
 from app.config import SCOPES
@@ -226,31 +226,48 @@ def refresh_from_api(vms, projects, compute, skipped):
     return vms, projects
 
 
-def check_vm_posture(scope, scope_id, job_id, *, sink):
-    """Writes *VM Service Accounts* and *VM Hardening*: the scope's instances and compute projects from the inventory (which projects
-    have VMs, and the copy of record if the API is refused), then each such project's instances and metadata from the Compute API."""
-    print(f"🖥️ [{job_id}] Checking {VM_SA_CHECK} and {VM_HARDENING_CHECK} under {scope} {scope_id}...")
+def project_inventory(asset_client, project_ids, *collectors):
+    """The instances and compute projects of ``project_ids``, one listing per project (v20.1), grouped by kind as :func:`by_kind` groups
+    them. A project whose listing fails is noted under each collector's *Projects not checked* and left out."""
+    grouped = {}
+    for project_id in project_ids:
+        try:
+            listed = by_kind(list_assets(asset_client, f"projects/{project_id}", VM_TYPES))
+        except Exception as e:
+            for collector in collectors:
+                collector.add(project_id, e, detail="the inventory listing failed; the project's instances were not judged")
+            continue
+        for kind, facts in listed.items():
+            grouped.setdefault(kind, []).extend(facts)
+    return grouped
+
+
+def check_vm_posture(scope, scope_id, job_id, projects, *, sink):
+    """Writes *VM Service Accounts* and *VM Hardening* for ``projects``: each project's instances and compute project from its inventory
+    (the copy of record if the API is refused), then its instances and metadata from the Compute API; the roles of the default accounts in
+    use from one IAM search per account under the scope.
+
+    A project-level check since v20.1 (ADR-063): it listed the whole scope once and then read the Compute API project by project —
+    the scope shard's third-longest pole, at about 0.5 s a project. Same reads per project, same rows."""
+    project_ids = [p["projectId"] for p in projects]
+    print(f"🖥️ [{job_id}] Checking {VM_SA_CHECK} and {VM_HARDENING_CHECK} in {len(project_ids)} projects under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        grouped = by_kind(list_assets(asset_client, parent, VM_TYPES))
     except Exception as e:
-        logging.error(f"[{job_id}] {VM_SA_CHECK}: could not list under {parent}: {e}")
+        logging.error(f"[{job_id}] {VM_SA_CHECK}: no Asset Inventory client for {parent}: {e}")
         for check in VM_CHECKS:
             sink.write_finding(job_id, check.replace(" ", "_"), {"Check": check, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    vms = [instance_facts(fact) for fact in grouped.get("instances", [])]
-    projects = {fact["name"]: metadata_items(fact["data"].get("commonInstanceMetadata")) for fact in grouped.get("projects", [])}  # the fallback
     skipped, hardening_skipped, roles_by_account = NotChecked(VM_SA_CHECK), NotChecked(VM_HARDENING_CHECK), {}
-    vms, projects = refresh_from_api(vms, projects, gcp.api_build("compute", "v1", credentials=credentials), hardening_skipped)
+    grouped = project_inventory(asset_client, project_ids, skipped, hardening_skipped)
+    vms = [instance_facts(fact) for fact in grouped.get("instances", [])]
+    projects_metadata = {fact["name"]: metadata_items(fact["data"].get("commonInstanceMetadata")) for fact in grouped.get("projects", [])}  # the fallback
+    vms, projects_metadata = refresh_from_api(vms, projects_metadata, gcp.api_build("compute", "v1", credentials=credentials), hardening_skipped)
     for email in default_accounts_in_use([vm for vm in vms if not vm["managed"]]):
-        try:
-            roles_by_account[email] = account_roles(asset_client, parent, email)
-        except Exception as e:
-            roles_by_account[email] = None
-            skipped.add(parent, e, detail=f"roles of {email}: the IAM search failed")
+        roles_by_account[email] = roles_of(asset_client, parent, email, skipped)
     write_rows(sink, job_id, VM_SA_CHECK, vm_service_account_rows(vms, roles_by_account), VM_SA_ALL_CLEAR)
-    write_rows(sink, job_id, VM_HARDENING_CHECK, vm_hardening_rows(vms, projects), VM_HARDENING_ALL_CLEAR)
+    write_rows(sink, job_id, VM_HARDENING_CHECK, vm_hardening_rows(vms, projects_metadata), VM_HARDENING_ALL_CLEAR)
     skipped.write(sink, job_id)
     hardening_skipped.write(sink, job_id)
