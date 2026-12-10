@@ -8,8 +8,84 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.0.3`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.1.0`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.1.0 — The scope shard measured and unloaded
+
+A release for large organizations. Every shard now records how long each of its checks ran
+and the HTTP 429 answers it saw, and the five organization-level checks that read the
+organization project by project — the whole of the scope shard's growth — run per project,
+in the project shards of a sharded scan. No new role, API, variable, check name or column;
+the stability surface is unchanged. Decision record: ADR-063.
+
+### What changes for a large organization
+
+The scope shard — the one task that runs the organization-level checks — grew by about a
+second a project and reached its 20-minute budget (`SHARD_TIME_BUDGET_SECONDS`) at some 1,200
+projects, after which the report listed the checks it could not finish as errors. The per-check
+timings this release adds showed the shard's time to be one check's, not the sum: its checks
+run fifteen at a time, and the slowest read the organization's inventory once and then every
+project's APIs one by one. Those five now run where the other project checks run.
+
+Measured on the 1,000-project synthetic organization through the deployed path (a separate
+Cloud Run service with the worker's settings, 25 concurrent shards): the scope shard
+**1,013 s → 179 s**, the scan **19 min → 15 min** (three waves of project shards, which did not
+grow: 302–349 s before, the same after), 1,000 of 1,000 projects covered, every row of the
+moved checks identical except for the projects the synthetic organization denies every read
+to (below). The offline harness agrees: at 1,000 projects and 150 ms the scope shard 990 s → 181 s;
+at 5,000 projects (CPU only) 567 s → 119 s, and the project shards did not grow (median 55 s
+before and after). After the moves the slowest organization-level checks grow at about 0.17 s a
+project (Platform Footprint, Duplicate Log Routing, Service Account Impersonation, Cloud Armor
+Policy Content), so the default budget now holds to roughly **7,000 projects** and
+`SHARD_TIME_BUDGET_SECONDS=1800` to about **10,000** — the sizing table in
+[docs/architecture.md](docs/architecture.md#sizing-for-your-organization) has the new figures.
+Beyond that, the four checks named are the next to shrink.
+
+### Changed
+
+- **Serverless Exposure and Serverless Service Accounts**, **Synthetic and SLO Coverage**,
+  **VM Service Accounts and VM Hardening**, **Serverless Cost Hygiene** and the **GKE security
+  posture** (GKE Credential Exposure, Control Plane Exposure, Node Hardening, Threat Detection,
+  Cluster Resilience) are project-level checks: each reads its projects' inventory one project
+  at a time (its IAM search scoped to the project where it had one), then the same APIs as
+  before, and writes the same rows. The scope shard runs 43 checks, a project shard 40; an
+  inline scan (up to `SCAN_SHARD_SIZE` projects) runs the same 77 as before.
+- A project the scanner cannot read at all is now a line under *Projects not checked* for
+  those checks, as it is for every project check — the scope-wide inventory used to show its
+  workloads regardless. The project searches that turned the inventory's project numbers into
+  IDs are gone: under one project's listing everything is that project's.
+- The roles of a default or node service account are still one IAM search per account under
+  the scope, now under the 429 backoff like the per-project searches.
+
+### Added
+
+- **Every shard records its timings and its 429 answers.** A shard's marker carries the seconds
+  each check ran (`check_seconds` — from the moment it started, a check the budget cut off
+  timed to that moment) and the HTTP 429 answers its instance received while it ran, by API host
+  (`rate_limited`); the worker logs one line per check as it finishes and, at the shard's end,
+  its slowest checks and the 429 answers. The count is taken where the answer arrives — the
+  Discovery clients' request builder, a channel interceptor on the gRPC clients, the response
+  status of the plain `requests` calls — once per answer, whatever the caller does with it
+  (the Storage client's own calls are not counted). An instance serves up to four shards at a
+  time, so a shard's 429 figure is its instance's over its lifetime.
+- `tools/synthetic_scan.py` prints three tables from the markers of a sharded run: the scope
+  shard's checks by the seconds they ran, the project shards' slowest checks, the run's 429
+  answers by host.
+- A shard's sink is closed once its plan has returned: a check that outlives the time budget
+  keeps running until the request ends, but what it writes after that no longer lands beside
+  the marker (it used to land in a prefix the aggregation had read or already deleted).
+
+### Tests
+
+- Every move: one listing per project, the number-named resources attributed to their project,
+  a refused listing as the project's line under each record the check writes, no client as the
+  Error record, two projects of one shard judged together; the registry's plans re-pinned;
+  the sharded-against-inline harness test held throughout.
+- The 429 counter: the request builder, the interceptor with and without attribution, the
+  `requests` path, the synthetic provider's injected 429s under the real hosts; the runner's
+  timings including a cut-off and a never-started check; the marker fields and log lines; the
+  closed sink; the harness tables.
 
 ## v20.0.3 — The dependencies of December; the test image modelled
 
