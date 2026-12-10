@@ -216,20 +216,27 @@ def test_service_account_rows_by_account_roles_and_kind():
 class Inventory:
     def __init__(self, assets=(), public=(), bindings=None, error=None, search_error=None, resources=None, resource_error=None):
         self.assets, self.public, self.bindings, self.error, self.search_error = list(assets), list(public), bindings or {}, error, search_error
-        self.resources, self.resource_error, self.requests, self.queries, self.searches = resources or {}, resource_error, [], [], []
+        self.resources, self.resource_error, self.requests, self.queries, self.searches, self.scopes = resources or {}, resource_error, [], [], [], []
 
     def list_assets(self, request):
         self.requests.append(request)
         if self.error:
             raise self.error
-        return [a for a in self.assets if any(a.name.startswith('//' + t.split('/')[0]) for t in request['asset_types'])]
+        parent = str(request.get('parent') or '')
+        if parent.startswith('projects/'):  # v20.1: one listing per project (the index names some assets by project number: those stay)
+            project_id = parent.split('/', 1)[1]
+            owned = [a for a in self.assets if f'/projects/{project_id}/' in a.name or a.name.split('/projects/')[-1].split('/')[0].isdigit()]
+        else:
+            owned = self.assets
+        return [a for a in owned if any(a.name.startswith('//' + t.split('/')[0]) for t in request['asset_types'])]
 
     def search_all_iam_policies(self, request):
         self.queries.append(request['query'])
+        self.scopes.append(request['scope'])
         if self.search_error:
             raise self.search_error
         if request['query'].startswith('memberTypes:'):
-            return iter(self.public)
+            return iter([r for r in self.public if not request['scope'].startswith('projects/') or f"/projects/{request['scope'].split('/', 1)[1]}/" in r.resource])
         email = request['query'].split('"')[1]
         bindings = [SimpleNamespace(role=role, members=[f'serviceAccount:{email}']) for role in self.bindings.get(email, [])]
         return iter([SimpleNamespace(asset_type='cloudresourcemanager.googleapis.com/Project', resource=f'//cloudresourcemanager.googleapis.com/projects/{PROJECT}',
@@ -303,6 +310,9 @@ INVENTORY = [service('quiz', no_iam=True), service('web', ingress='all', iap=Tru
 PUBLIC = [policy_result(resource_name('demo'), 'roles/run.invoker', ['allUsers'])]
 
 
+PROJECTS = [{'projectId': PROJECT, 'projectNumber': NUMBER}]
+
+
 def test_check_serverless_posture_end_to_end(gcp, monkeypatch):
     inventory = Inventory(INVENTORY, PUBLIC, {DEFAULT: ['roles/editor']})
     apis = {'run': RunApi(services=[v2_service('quiz', no_iam=True), v2_service('web', iap=True, account=DEDICATED), v2_service('worker', 'INGRESS_TRAFFIC_INTERNAL_ONLY', account=DEDICATED),
@@ -314,27 +324,29 @@ def test_check_serverless_posture_end_to_end(gcp, monkeypatch):
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: apis[name])
     sink = Sink()
-    sl.check_serverless_posture('organization', '987654321', JOB, sink=sink)
+    sl.check_serverless_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     records = sink.by_check()
     assert {name: record['Status'] for name, record in records.items()} == {'Serverless Exposure': IR, 'Serverless Service Accounts': AR}
     assert [(r['Workload'], r['Issue'], r['Invoker']) for r in records['Serverless Exposure']['Finding']] == [('demo', 'Public endpoint.', 'public'), ('quiz', 'Public endpoint.', 'public')]
     assert [(r['Workload'], r['Service Account']) for r in records['Serverless Service Accounts']['Finding']] == [('quiz', DEFAULT)]
     assert records['Serverless Service Accounts']['Finding'][0]['Detail'].startswith('Runs as the Compute Engine default service account, which holds roles/editor')
-    assert inventory.requests[0]['asset_types'] == sl.SERVERLESS_TYPES and inventory.queries == [sl.PUBLIC_QUERY, f'policy:"{DEFAULT}"'] and sink.not_checked() == []
+    # v20.1: the inventory and the public-invoker search are read per project; the roles of a default account under the whole scope, as before.
+    assert [(r['parent'], r['asset_types']) for r in inventory.requests] == [(f'projects/{PROJECT}', sl.SERVERLESS_TYPES)]
+    assert list(zip(inventory.queries, inventory.scopes)) == [(sl.PUBLIC_QUERY, f'projects/{PROJECT}'), (f'policy:"{DEFAULT}"', 'organizations/987654321')] and sink.not_checked() == []
     assert [c[0] for c in apis['run'].calls] == ['services', 'jobs', 'getIamPolicy', 'getIamPolicy', 'getIamPolicy', 'getIamPolicy'] and [c[0] for c in apis['cloudfunctions'].calls] == ['functions']
     assert all('_status' not in r for record in records.values() for r in record['Finding'])
     # The API is the copy of record: quiz turned its invoker check back on and moved to a dedicated account, demo lost its public binding, a new public service appeared.
     apis['run'] = RunApi(services=[v2_service('quiz', account=DEDICATED), v2_service('web', iap=True, account=DEDICATED), v2_service('demo', account=DEDICATED), v2_service('new', no_iam=True)],
                          jobs=[{'name': f'projects/{PROJECT}/locations/{REGION}/jobs/nightly', 'template': {'template': {'serviceAccount': DEDICATED}}}])
     sink = Sink()
-    sl.check_serverless_posture('organization', '987654321', JOB, sink=sink)
+    sl.check_serverless_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     records = sink.by_check()
     assert [(r['Workload'], r['Issue']) for r in records['Serverless Exposure']['Finding']] == [('new', 'Public endpoint.')]
     assert [(r['Workload'], r['Service Account']) for r in records['Serverless Service Accounts']['Finding']] == [('new', DEFAULT)]
     # The API reads failing: the inventory's copy serves, and Projects not checked says so.
     apis = {'run': RunApi(error=RuntimeError('403 run.services.list denied')), 'cloudfunctions': RunApi(error=RuntimeError('403 Cloud Functions API has not been used in project'))}
     sink = Sink()
-    sl.check_serverless_posture('organization', '987654321', JOB, sink=sink)
+    sl.check_serverless_posture('organization', '987654321', JOB, PROJECTS, sink=sink)
     assert [(r['Workload'], r['Issue']) for r in sink.by_check()['Serverless Exposure']['Finding']] == [('demo', 'Public endpoint.'), ('quiz', 'Public endpoint.')]
     assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [
         (PROJECT, "Serverless Exposure (Cloud Run services and jobs: the API read failed; the inventory's copy was used, which can lag changes by hours)"),
@@ -344,27 +356,86 @@ def test_check_serverless_posture_end_to_end(gcp, monkeypatch):
     inventory = Inventory([service('demo', account=DEDICATED), service('quiz', no_iam=True)], PUBLIC, search_error=RuntimeError('503 search'))
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
     sink = Sink()
-    sl.check_serverless_posture('project', PROJECT, JOB, sink=sink)
+    sl.check_serverless_posture('project', PROJECT, JOB, PROJECTS, sink=sink)
     assert [(r['Workload'], r['Invoker']) for r in sink.by_check()['Serverless Exposure']['Finding']] == [('quiz', 'public')]  # demo's binding is unknown without the search
     assert 'could not be read' in sink.by_check()['Serverless Service Accounts']['Finding'][0]['Detail']
-    assert [r['Skipped check'] for r in sink.not_checked()] == [
-        'Serverless Exposure (public invokers: the IAM policy search failed; only the invoker-check setting and the API policies were read)',
-        "Serverless Exposure (invoker policy of demo: the API read failed; the IAM search's copy was used)",
-        "Serverless Exposure (invoker policy of quiz: the API read failed; the IAM search's copy was used)",
-        f'Serverless Service Accounts (roles of {DEFAULT}: the IAM search failed)']
-    # Nothing in scope: two all-clear rows and no API call. A listing that fails: two Errors.
+    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [
+        (PROJECT, 'Serverless Exposure (public invokers: the IAM policy search failed; only the invoker-check setting and the API policies were read)'),
+        (PROJECT, "Serverless Exposure (invoker policy of demo: the API read failed; the IAM search's copy was used)"),
+        (PROJECT, "Serverless Exposure (invoker policy of quiz: the API read failed; the IAM search's copy was used)"),
+        (f'projects/{PROJECT}', f'Serverless Service Accounts (roles of {DEFAULT}: the IAM search failed)')]
+    # Nothing in the projects: two all-clear rows and no API call. A project whose listing fails: noted under both records, the rest judged.
     api = RunApi()
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: Inventory())
     monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: api)
     sink = Sink()
-    sl.check_serverless_posture('folder', '42', JOB, sink=sink)
+    sl.check_serverless_posture('folder', '42', JOB, PROJECTS, sink=sink)
     assert {name: record['Finding'] for name, record in sink.by_check().items()} == {'Serverless Exposure': [{'Status': sl.EXPOSURE_ALL_CLEAR}],
                                                                                       'Serverless Service Accounts': [{'Status': sl.SERVERLESS_SA_ALL_CLEAR}]}
     assert api.calls == []
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: Inventory(error=RuntimeError('503 inventory unavailable')))
     sink = Sink()
-    sl.check_serverless_posture('folder', '42', JOB, sink=sink)
+    sl.check_serverless_posture('folder', '42', JOB, PROJECTS, sink=sink)
+    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'Serverless Exposure': C, 'Serverless Service Accounts': C}
+    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [(PROJECT, "Serverless Exposure (the inventory listing failed; the project's workloads were not judged)"),
+                                                                             (PROJECT, "Serverless Service Accounts (the inventory listing failed; the project's workloads were not judged)")]
+    # No Asset Inventory client at all: two Errors.
+    monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: (_ for _ in ()).throw(RuntimeError('no credentials')))
+    sink = Sink()
+    sl.check_serverless_posture('folder', '42', JOB, PROJECTS, sink=sink)
     assert {name: record['Status'] for name, record in sink.by_check().items()} == {'Serverless Exposure': 'Error', 'Serverless Service Accounts': 'Error'}
+
+
+def test_check_serverless_posture_reads_each_project_of_a_shard(gcp, monkeypatch):
+    """v20.1: a project-level check — the shard's projects are listed and searched one by one, and the rows of both come out as one scan's would."""
+    other, other_number = 'stark-run-dev', '208800000001'
+    inventory = Inventory([service('quiz', no_iam=True), service('api', account=DEDICATED, project=other), run_job('nightly', project=other, account=f'{other_number}-compute@developer.gserviceaccount.com')],
+                          [policy_result(resource_name('api', project=other), 'roles/run.invoker', ['allAuthenticatedUsers'])], {DEFAULT: ['roles/editor']})
+    run_apis = {PROJECT: RunApi(services=[v2_service('quiz', no_iam=True)]),
+                other: RunApi(services=[v2_service('api', account=DEDICATED, project=other)],
+                              jobs=[{'name': f'projects/{other}/locations/{REGION}/jobs/nightly', 'template': {'template': {'serviceAccount': f'{other_number}-compute@developer.gserviceaccount.com'}}}],
+                              policies={f'projects/{other}/locations/{REGION}/services/api': ['allAuthenticatedUsers']})}
+
+    class RunByProject:  # one v2 client answering for both projects: the parent names the project
+        def projects(self):
+            return self
+
+        def locations(self):
+            return self
+
+        def services(self):
+            return _Routed(run_apis, 'services')
+
+        def jobs(self):
+            return _Routed(run_apis, 'jobs')
+    monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
+    monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: RunByProject())
+    sink = Sink()
+    sl.check_serverless_posture('organization', '987654321', JOB, [*PROJECTS, {'projectId': other, 'projectNumber': other_number}], sink=sink)
+    records = sink.by_check()
+    assert [r['parent'] for r in inventory.requests] == [f'projects/{PROJECT}', f'projects/{other}']
+    assert inventory.scopes == [f'projects/{other}', f'projects/{PROJECT}', 'organizations/987654321', 'organizations/987654321']  # two public searches (project order), two accounts' roles
+    assert [(r['Project'], r['Workload'], r['Invoker']) for r in records['Serverless Exposure']['Finding']] == [(other, 'api', 'public'), (PROJECT, 'quiz', 'public')]
+    assert [(r['Project'], r['Workload']) for r in records['Serverless Service Accounts']['Finding']] == [(other, 'nightly'), (PROJECT, 'quiz')]
+    assert sink.not_checked() == []
+
+
+class _Routed:
+    """``services()`` / ``jobs()`` of :class:`RunByProject`: a :class:`_Collection` of the project's ``RunApi``, chosen by the parent or resource."""
+    def __init__(self, apis, collection):
+        self.apis, self.collection = apis, collection
+
+    def _collection(self, name):
+        return _Collection(self.apis[name.split('projects/', 1)[1].split('/', 1)[0]], self.collection)
+
+    def list(self, parent):
+        return self._collection(parent).list(parent=parent)
+
+    def list_next(self, previous_request, previous_response):
+        return None
+
+    def getIamPolicy(self, resource):
+        return self._collection(resource).getIamPolicy(resource=resource)
 
 
 class ComputeEdge:
@@ -419,7 +490,7 @@ def test_refresh_load_balancers_reads_the_api_copy_and_falls_back(gcp, monkeypat
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: apis[name])
     sink = Sink()
-    sl.check_serverless_posture('project', PROJECT, JOB, sink=sink)
+    sl.check_serverless_posture('project', PROJECT, JOB, PROJECTS, sink=sink)
     assert [(r['Workload'], r['Issue']) for r in sink.by_check()['Serverless Exposure']['Finding']] == [('behind-lb', 'Load balancer bypassed.')] and sink.not_checked() == []
 
 
@@ -507,9 +578,11 @@ def test_check_container_scanning_end_to_end(gcp, monkeypatch):
 def test_the_three_names_are_catalogued_scope_level_and_new():
     for name in (*sl.SERVERLESS_CHECKS, sl.SCANNING_CHECK):
         assert CATEGORY_MAP[name] == 'Security & Identity' and name not in RESHAPED_CHECKS
-    assert sl.EXPOSURE_CHECK in registry.SCOPE_LEVEL_CHECKS and sl.SCANNING_CHECK in registry.SCOPE_LEVEL_CHECKS
+    assert sl.EXPOSURE_CHECK not in registry.SCOPE_LEVEL_CHECKS and sl.SCANNING_CHECK in registry.SCOPE_LEVEL_CHECKS  # v20.1: Serverless Exposure runs per project
     names = [spec.name for spec in registry.build_check_plan('folder', '42', JOB, [], [], [])]
     assert sl.EXPOSURE_CHECK in names and sl.SCANNING_CHECK in names and sl.SERVERLESS_SA_CHECK not in names  # the second record shares the first's spec
+    assert sl.EXPOSURE_CHECK in [spec.name for spec in registry.project_check_plan('organization', '1', JOB, [{'projectId': PROJECT}], [], [])]
+    assert sl.EXPOSURE_CHECK not in [spec.name for spec in registry.scope_check_plan('organization', '1', JOB)]
 
 
 # --- v18.8: Serverless Cost Hygiene ------------------------------------------------------------------------------------------

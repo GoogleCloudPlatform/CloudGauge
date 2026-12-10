@@ -78,6 +78,7 @@ Statuses: **Accepted** (in force), **Superseded by ADR-0NN** (replaced; the newe
 | [ADR-060](#adr-060--the-logo-on-the-pages-one-inline-svg-template-the-favicon-as-a-data-url-an-animation-driven-by-the-poll-and-additive-to-the-progress-bar-the-test-image-carries-what-tests-pin-v2001) | The logo on the pages: one inline SVG template, the favicon as a data URL, an animation driven by the poll and additive to the progress bar; the test image carries what tests pin | v20.0.1 | Accepted |
 | [ADR-061](#adr-061--a-published-tag-whose-build-fails-is-replaced-on-the-fix-commit-while-nobody-has-deployed-it-otherwise-a-new-patch-v2001) | A published tag whose build fails is replaced on the fix commit while nobody has deployed it; otherwise a new patch | v20.0.1 | Accepted |
 | [ADR-062](#adr-062--dependencies-move-in-monthly-groups-the-suite-runs-under-the-new-pins-before-the-merge-a-client-major-is-exercised-on-the-canary-v2002) | Dependencies move in monthly groups; the suite runs under the new pins before the merge; a client major is exercised on the canary | v20.0.2 | Accepted |
+| [ADR-063](#adr-063--the-scope-shard-keeps-the-organization-wide-reads-a-check-that-reads-project-by-project-is-a-project-check-moved-in-the-order-the-timings-rank-it-v2010) | The scope shard keeps the organization-wide reads; a check that reads project by project is a project check, moved in the order the timings rank it | v20.1.0 | Accepted |
 
 ## ADR-001 — The modular application built by an app factory (v5)
 
@@ -145,7 +146,7 @@ Statuses: **Accepted** (in force), **Superseded by ADR-0NN** (replaced; the newe
 
 **Alternatives.** Raising the request timeout and memory; a batch job outside Cloud Run. Neither keeps the single-service deployment and the unchanged user flow.
 
-**Consequences.** The Cloud Run timeout must cover the dispatch deadline (3600 s); concurrency 4 spreads shards across instances; the scope shard grows with the organization and is the first thing to size past a couple of thousand projects (ADR-050 records the measurements).
+**Consequences.** The Cloud Run timeout must cover the dispatch deadline (3600 s); concurrency 4 spreads shards across instances; the scope shard grows with the organization and is the first thing to size past a couple of thousand projects (ADR-050 records the measurements; ADR-063 moves the checks that made it grow into the project shards).
 
 **References.** RELEASE_NOTES.md › v7; docs/architecture.md › Scaling to Large Organizations.
 
@@ -946,3 +947,17 @@ Statuses: **Accepted** (in force), **Superseded by ADR-0NN** (replaced; the newe
 **Consequences.** The release notes name every bump; the canary script gained the drafted-fixes call.
 
 **References.** RELEASE_NOTES.md › v20.0.2 › Dependencies.
+
+## ADR-063 — The scope shard keeps the organization-wide reads; a check that reads project by project is a project check, moved in the order the timings rank it (v20.1.0)
+
+**Status:** Accepted · **Since:** v20.1.0, 2026-12-10
+
+**Context.** The scope shard's time grew by about a second a project (ADR-050: 8 minutes at 500 synthetic projects, 17 at 1,000) and would pass its 20-minute budget from some 1,200 projects, while an external deployment had scanned 8,586. Per-check timings in every shard marker (v20.1) showed the shard's time to be one check's, not the sum: its 48 checks run fifteen at a time, and one — Serverless Exposure, 1,008 of the shard's 1,013 seconds at 1,000 projects — read the organization's inventory once and then every project's APIs one by one; four more did the same at 0.26–0.58 s a project (Synthetic and SLO Coverage, VM Service Accounts, Serverless Cost Hygiene, GKE Credential Exposure), the rest were under 0.17 s a project. No HTTP 429 answer was seen in any measured run.
+
+**Decision.** The scope shard keeps the checks that read the organization in one or a few calls. A check whose work grows with the number of projects — one that lists or reads project by project — is a project-level check: it takes the project list, runs in the project shards of a sharded scan and over every project inline, reads what it read before per project (its inventory listing and its IAM search scoped to the project, the same APIs after them, the backoff on the searches) and writes the same rows either way (ADR-030). The checks move in the order the timings rank them, one pull request each, the harness and a real organization re-run after each: Serverless Exposure with Serverless Service Accounts first, then Synthetic and SLO Coverage, VM Service Accounts, Serverless Cost Hygiene and GKE Credential Exposure for v20.1.0; the slower-growing rest when the figures call for it. No new environment variable.
+
+**Alternatives.** Splitting the scope shard into several scope tasks by check group (weighed first and dropped once the timings were in: checks already run side by side, so a group buys no time against a single check that alone exceeds the budget, and the per-group timings it promised the markers already carry per check); parallelising the loops where they stand (bounded by one instance's CPU, and it concentrates every project's calls in one task); a per-caller rate guard on the Asset Inventory and Resource Manager calls now moved to twenty-five concurrent shards (deferred: nothing measured could set its limit — the 429 counter in every marker is the alarm, and the project shards already read those APIs per project for other checks).
+
+**Consequences.** After the five moves the scope shard's slowest check grows at about 0.17 s a project, so the default budget holds to roughly 7,000 projects and `SHARD_TIME_BUDGET_SECONDS=1800` to about 10,000; the project shards absorb the work without growing (about 2.6 s a project spread over fifteen workers under a six-minute check). The moved checks' records come from several shards and merge as the other project checks' do; a listing that fails for one project is a line under *Projects not checked*, not an Error record for the whole check — and a project the scanner cannot read is such a line too, as it is for every project check, where the scope-wide inventory used to show its workloads regardless. `SCOPE_LEVEL_CHECKS` shrinks with each move and the worker's plan pins change with it.
+
+**References.** RELEASE_NOTES.md › v20.1.0; docs/architecture.md › Sizing for your organization (*The scope shard*, *What a shard records*).

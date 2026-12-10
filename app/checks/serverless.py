@@ -2,11 +2,12 @@
 Serverless and edge exposure, the serverless half (v18.6).
 
 Cloud Run and Cloud Functions were the one compute family the tool never judged
-for exposure or identity. Everything here comes from one Cloud Asset Inventory
-read under the scope (services, jobs, functions, serverless NEGs and the
-backend services that put them behind a load balancer — the search index first,
-the listing as the fallback) plus the public-principal IAM search the data
-checks already run, with **fresh reads** per project that has services: the
+for exposure or identity. Everything here comes from a Cloud Asset Inventory
+read per project (one read under the whole scope until v20.1 — services, jobs,
+functions, serverless NEGs and the backend services that put them behind a load
+balancer — the search index first, the listing as the fallback) plus the
+public-principal IAM search the data checks already run, per project, with
+**fresh reads** per project that has services: the
 Cloud Run v2 API (``services.list``, ``getIamPolicy`` per service), the
 Cloud Functions v2 API (``functions.list``) and, where serverless NEGs exist,
 the Compute API (``networkEndpointGroups`` and ``backendServices``
@@ -38,6 +39,13 @@ and ingress live): they are judged once, through the service, labelled as
 functions. API Gateway configurations are not read (no API Gateway in the
 organization this shipped from; a later addition).
 
+v20.1 (ADR-063): Serverless Exposure and Serverless Service Accounts are
+**project-level** checks — the inventory listing and the public-invoker IAM
+search per project, then the APIs per project as before — so a sharded scan
+runs them in the project shards. They read the same things and write the same
+rows; the scope shard, where they ran over every project one by one, is
+shorter by about a second a project.
+
 v18.8 adds **Serverless Cost Hygiene** (Cost Optimization, its own listing of
 the scope's services, jobs, gen-2 functions and Serverless VPC Access
 connectors, then the Cloud Run v2 and VPC Access APIs per project that has
@@ -59,6 +67,7 @@ from app.checks.not_checked import NotChecked
 from app.checks.vm_hardening import is_default_account
 from app.config import SCOPES
 from app.services import gcp
+from app.utils import call_api_with_backoff
 
 EXPOSURE_CHECK = "Serverless Exposure"
 SERVERLESS_SA_CHECK = "Serverless Service Accounts"
@@ -419,35 +428,76 @@ def refresh_from_api(workloads, invokers, credentials, skipped):
 
 # --- the checks -------------------------------------------------------------------------------------------------------------
 
-def check_serverless_posture(scope, scope_id, job_id, *, sink):
-    """Writes *Serverless Exposure* and *Serverless Service Accounts*: the scope's serverless workloads and their load balancers from the
-    inventory, the public invokers from the IAM search, then each project's workloads and invoker policies from the APIs."""
-    print(f"☁️ [{job_id}] Checking {EXPOSURE_CHECK} and {SERVERLESS_SA_CHECK} under {scope} {scope_id}...")
+def project_inventory(asset_client, project_ids, *collectors):
+    """The serverless inventory of ``project_ids`` — services, jobs, functions, serverless NEGs and backend services — one listing per
+    project, grouped by kind as :func:`by_kind` groups them. A project whose listing fails is noted under each collector's *Projects
+    not checked* and left out."""
+    grouped = {}
+    for project_id in project_ids:
+        try:
+            listed = by_kind(list_assets(asset_client, f"projects/{project_id}", SERVERLESS_TYPES))
+        except Exception as e:
+            for collector in collectors:
+                collector.add(project_id, e, detail="the inventory listing failed; the project's workloads were not judged")
+            continue
+        for kind, facts in listed.items():
+            grouped.setdefault(kind, []).extend(facts)
+    return grouped
+
+
+def public_invokers_of(asset_client, workloads, skipped):
+    """``{resource: member}`` — the public principal on an invoker role, from one IAM search per project that has a service or a gen-1
+    function (the whole scope's one search before v20.1; a project-level check reads its own projects). A search that fails, after
+    the backoff, is noted: the invoker-check setting and the API policies still decide."""
+    invokers = {}
+    for project_id in sorted({w["project_id"] for w in workloads.values() if w["kind"] != JOB}):
+        request = {"scope": f"projects/{project_id}", "query": PUBLIC_QUERY, "asset_types": INVOKER_TYPES}
+        results = call_api_with_backoff(
+            lambda: list(asset_client.search_all_iam_policies(request=request)), context_message=f"public invokers of {project_id}",
+            on_error=lambda e: skipped.add(project_id, e, detail="public invokers: the IAM policy search failed; only the invoker-check setting and the API policies were read"))
+        invokers.update(public_invokers(public_policy_rows(results)))
+    return invokers
+
+
+def roles_of(asset_client, parent, email, sa_skipped):
+    """The roles ``email`` holds under ``parent`` (:func:`account_roles`, with the backoff), or ``None`` when the search failed — noted."""
+    failed = []
+
+    def note(error):
+        failed.append(error)
+        sa_skipped.add(parent, error, detail=f"roles of {email}: the IAM search failed")
+    roles = call_api_with_backoff(lambda: account_roles(asset_client, parent, email), context_message=f"roles of {email}", on_error=note)
+    return None if failed else roles
+
+
+def check_serverless_posture(scope, scope_id, job_id, projects, *, sink):
+    """Writes *Serverless Exposure* and *Serverless Service Accounts* for ``projects``: each project's serverless workloads and load
+    balancers from its inventory and its public invokers from one IAM search, then its workloads and invoker policies from the APIs;
+    the roles of the default accounts in use from one IAM search per account under the scope.
+
+    A project-level check since v20.1 (ADR-063): it used to read the whole scope's inventory in one listing and then the APIs project
+    by project — at about a second a project, the scope shard's longest pole, past the shard's time budget from some 1,200 projects.
+    Over the shard's projects it reads the same things and writes the same rows; a sharded scan now spreads it over the project shards."""
+    project_ids = [p["projectId"] for p in projects]
+    print(f"☁️ [{job_id}] Checking {EXPOSURE_CHECK} and {SERVERLESS_SA_CHECK} in {len(project_ids)} projects under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        grouped = by_kind(list_assets(asset_client, parent, SERVERLESS_TYPES))
     except Exception as e:
-        logging.error(f"[{job_id}] {EXPOSURE_CHECK}: could not list under {parent}: {e}")
+        logging.error(f"[{job_id}] {EXPOSURE_CHECK}: no Asset Inventory client for {parent}: {e}")
         for check in SERVERLESS_CHECKS:
             sink.write_finding(job_id, check.replace(" ", "_"), {"Check": check, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    skipped, sa_skipped, invokers, roles_by_account = NotChecked(EXPOSURE_CHECK), NotChecked(SERVERLESS_SA_CHECK), {}, {}
+    skipped, sa_skipped, roles_by_account = NotChecked(EXPOSURE_CHECK), NotChecked(SERVERLESS_SA_CHECK), {}
+    grouped = project_inventory(asset_client, project_ids, skipped, sa_skipped)
     if grouped.get("networkEndpointGroups"):
         grouped = refresh_load_balancers(grouped, gcp.api_build("compute", "v1", credentials=credentials), skipped)
     workloads, fronted = workloads_from_inventory(grouped), behind_load_balancers(grouped)
-    try:
-        invokers = public_invokers(public_policy_rows(asset_client.search_all_iam_policies(request={"scope": parent, "query": PUBLIC_QUERY, "asset_types": INVOKER_TYPES})))
-    except Exception as e:
-        skipped.add(parent, e, detail="public invokers: the IAM policy search failed; only the invoker-check setting and the API policies were read")
+    invokers = public_invokers_of(asset_client, workloads, skipped)
     workloads, invokers = refresh_from_api(workloads, invokers, credentials, skipped)
     for email in default_accounts_in_use(workloads):
-        try:
-            roles_by_account[email] = account_roles(asset_client, parent, email)
-        except Exception as e:
-            roles_by_account[email] = None
-            sa_skipped.add(parent, e, detail=f"roles of {email}: the IAM search failed")
+        roles_by_account[email] = roles_of(asset_client, parent, email, sa_skipped)
     write_rows(sink, job_id, EXPOSURE_CHECK, exposure_rows(workloads, fronted, invokers), EXPOSURE_ALL_CLEAR)
     write_rows(sink, job_id, SERVERLESS_SA_CHECK, service_account_rows(workloads, roles_by_account), SERVERLESS_SA_ALL_CLEAR)
     skipped.write(sink, job_id)
