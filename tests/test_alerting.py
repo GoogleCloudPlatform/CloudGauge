@@ -249,39 +249,49 @@ def test_check_synthetic_coverage_end_to_end(gcp):
     service = f'projects/{P}/services/web'
     gcp.discovery.apis['monitoring'] = FakeMonitoring(uptime={P: [uptime('edge', '34.1.2.3')]}, services={P: [{'name': service}]}, slos={service: [slo('web', 'availability')]},
                                                       policies={P: [policy('burn', condition={'conditionThreshold': {'filter': f'select_slo_burn_rate("{service}/serviceLevelObjectives/availability", "60m")'}})]})
+    projects = [{'projectId': 'stark-gke', 'projectNumber': '333'}, {'projectId': 'stark-run', 'projectNumber': '222'}, {'projectId': P, 'projectNumber': N}, {'projectId': 'idle', 'projectNumber': '444'}]
     s = Sink()
-    check_synthetic_coverage('organization', ORG, JOB, sink=s)
+    check_synthetic_coverage('organization', ORG, JOB, projects, sink=s)
     record = s.by_check()[SYNTHETIC_CHECK]
     assert record['Status'] == 'Investigation Recommended'
     assert [(r['Project'], r['Resource'], r['Issue']) for r in record['Finding']] == [('stark-gke', '—', 'No SLO.'), ('stark-run', '—', 'No SLO.'), (P, 'edge', 'No alert policy.')]
     assert s.not_checked() == []
-    assert gcp.assets.list_requests[0]['asset_types'] == list(alerting.SYNTHETIC_TYPES) and gcp.assets.list_requests[0]['parent'] == f'organizations/{ORG}'
+    # v20.1: one listing per project (the service the inventory names by number is its project's), no project search.
+    assert [(r['parent'], r['asset_types']) for r in gcp.assets.list_requests] == [(f'projects/{p["projectId"]}', list(alerting.SYNTHETIC_TYPES)) for p in projects]
+    assert [(r['scope'], r['asset_types']) for r in gcp.assets.requests] == [(f'projects/{p["projectId"]}', list(alerting.SYNTHETIC_TYPES)) for p in projects]  # the index first, per project; nothing else searched
     calls = gcp.discovery.apis['monitoring'].calls
-    assert calls[:3] == [('uptime', 'projects/stark-gke'), ('services', 'projects/stark-gke'), ('uptime', 'projects/stark-run')]  # the service named by number was renamed
+    assert calls[:3] == [('uptime', 'projects/stark-gke'), ('services', 'projects/stark-gke'), ('uptime', 'projects/stark-run')]  # the service named by number was its project's
     assert ('policies', f'projects/{P}') in calls and ('policies', 'projects/stark-gke') not in calls  # policies read only where an uptime check or SLO needs them
-    assert ('slos', service) in calls
+    assert ('slos', service) in calls and not any(name == 'projects/idle' for _, name in calls)  # nothing runs in idle: no Monitoring call
     # Nothing running: all clear with no Monitoring call.
     gcp.assets.assets.clear()
     gcp.discovery.apis['monitoring'] = FakeMonitoring()
     s = Sink()
-    check_synthetic_coverage('project', P, JOB, sink=s)
+    check_synthetic_coverage('project', P, JOB, [{'projectId': P, 'projectNumber': N}], sink=s)
     assert s.by_check()[SYNTHETIC_CHECK] == {'Check': SYNTHETIC_CHECK, 'Status': 'Compliant', 'Finding': [{'Status': alerting.SYNTHETIC_ALL_CLEAR}]}
     assert gcp.discovery.apis['monitoring'].calls == []
 
 
 def test_check_synthetic_coverage_failures(gcp):
+    projects = [{'projectId': P, 'projectNumber': N}, {'projectId': 'stark-run', 'projectNumber': '222'}]
     gcp.assets.list_errors['compute.googleapis.com/ForwardingRule'] = RuntimeError('inventory down')
     s = Sink()
-    check_synthetic_coverage('organization', ORG, JOB, sink=s)
-    assert s.by_check()[SYNTHETIC_CHECK] == {'Check': SYNTHETIC_CHECK, 'Status': 'Error', 'Finding': [{'Error': 'inventory down'}]}
+    check_synthetic_coverage('organization', ORG, JOB, projects, sink=s)
+    assert s.by_check()[SYNTHETIC_CHECK]['Status'] == 'Compliant'  # v20.1: a refused listing is the project's line, not the check's Error
+    assert [(r['Project'], r['Skipped check'], r['Reason']) for r in s.not_checked()] == [
+        (P, f"{SYNTHETIC_CHECK} (the inventory listing failed; the project's workloads were not judged)", 'inventory down'),
+        ('stark-run', f"{SYNTHETIC_CHECK} (the inventory listing failed; the project's workloads were not judged)", 'inventory down')]
     gcp.assets.list_errors.clear()
     gcp.assets.add_asset('compute.googleapis.com/GlobalForwardingRule', f'//compute.googleapis.com/projects/{P}/global/forwardingRules/edge-fr', {'name': 'edge-fr', 'IPAddress': '34.1.2.3'}, project_number=N)
     gcp.assets.add_asset('run.googleapis.com/Service', '//run.googleapis.com/projects/222/locations/asia-south1/services/web', {}, project_number='222')
-    gcp.assets.error = RuntimeError('search down')  # the project search for the number-named project fails: it stays named by number
+    gcp.assets.add('projects', 'stark-run', 'Run', project_number='222', organization=ORG)
     gcp.discovery.apis['monitoring'] = FakeMonitoring(errors={'uptime': RuntimeError('monitoring down')})
     s = Sink()
-    check_synthetic_coverage('organization', ORG, JOB, sink=s)
+    check_synthetic_coverage('organization', ORG, JOB, projects, sink=s)
     assert s.by_check()[SYNTHETIC_CHECK]['Status'] == 'Compliant'
-    assert [(r['Project'], r['Skipped check'], r['Reason']) for r in s.not_checked()] == [
-        (f'organizations/{ORG}', f'{SYNTHETIC_CHECK} (project names: the project search failed; the projects named by number stay so)', 'search down'),
-        ('222', SYNTHETIC_CHECK, 'monitoring down'), (P, SYNTHETIC_CHECK, 'monitoring down')]
+    assert [(r['Project'], r['Skipped check'], r['Reason']) for r in s.not_checked()] == [(P, SYNTHETIC_CHECK, 'monitoring down'), ('stark-run', SYNTHETIC_CHECK, 'monitoring down')]
+    # No Asset Inventory client at all: an Error record.
+    gcp.assets.client_error = RuntimeError('no credentials')
+    s = Sink()
+    check_synthetic_coverage('organization', ORG, JOB, projects, sink=s)
+    assert s.by_check()[SYNTHETIC_CHECK] == {'Check': SYNTHETIC_CHECK, 'Status': 'Error', 'Finding': [{'Error': 'no credentials'}]}

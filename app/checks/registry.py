@@ -264,7 +264,7 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
         CheckSpec("Cost Optimization", DUPLICATE_ROUTING_CHECK, check_duplicate_routing, (scope, scope_id, job_id)),
         CheckSpec("Operational Excellence & Observability", PROJECT_ROUTING_CHECK, check_project_routing, (scope_id, all_projects, job_id)),
         CheckSpec("Operational Excellence & Observability", CHANNELS_CHECK, check_alert_channels, (scope_id, all_projects, job_id)),
-        CheckSpec("Reliability & Resilience", SYNTHETIC_CHECK, check_synthetic_coverage, (scope, scope_id, job_id)),
+        CheckSpec("Reliability & Resilience", SYNTHETIC_CHECK, check_synthetic_coverage, (scope, scope_id, job_id, all_projects)),  # v20.1: per project (ADR-063)
         # v19: findings and vulnerabilities — SCC Active Findings (SCC v2 under the scope, through REST), SCC Detector Coverage per project (the
         # Security Center Management services), OS Vulnerabilities per project (VM Manager's reports per zone), Exposed Privileged VMs from one
         # listing of the scope's instances, firewall rules and policies (+ the IAM-policy search Service Account Privileges makes).
@@ -318,7 +318,7 @@ SCOPE_LEVEL_CHECKS = frozenset({
     ARMOR_CHECK, SCANNING_CHECK,  # v18.6: one listing each (two records for the first: SSL Certificate Health); Serverless Exposure went to the project shards in v20.1
     FOLDER_ROLES_CHECK, SECRET_SCOPE_CHECK,  # v18.7: the folders under the scope; one IAM search + one resource search (two records: Secret Manager Posture)
     SPEND_BRIEFING, SERVERLESS_COST_CHECK,  # v18.8: two BigQuery queries under the scope's ancestry (two records: Spend Anomalies); one listing of the scope's workloads and connectors
-    AUDIT_PIPELINE_CHECK, DUPLICATE_ROUTING_CHECK, SYNTHETIC_CHECK,  # v18.9: the scope's sinks; the aggregated sinks under it; one listing of its load balancers, services and clusters
+    AUDIT_PIPELINE_CHECK, DUPLICATE_ROUTING_CHECK,  # v18.9: the scope's sinks; the aggregated sinks under it (Synthetic and SLO Coverage went to the project shards in v20.1)
     SCC_FINDINGS_CHECK, EXPOSED_VM_CHECK,  # v19: SCC's findings under the scope; one listing of instances, firewall rules and policies
     FOOTPRINT_CHECK,  # v19.1: one all-types search under the scope (the two detection records read per project; the SA one is split)
     SUPPORT_BRIEFING,  # v19.2: one cases.search under the scope (two records: Case Hygiene)

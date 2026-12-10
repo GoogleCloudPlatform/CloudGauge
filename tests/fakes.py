@@ -468,6 +468,7 @@ class FakeAssets:
         self.iam_policies = []
         self.iam_error = None
         self.iam_queries = []
+        self.client_error = None  # raised when a client is built (v20.1: a check with no client writes an Error record)
 
     def add(self, kind, resource_id, display_name, parent=None, project_number=None, organization=None):
         """Adds a folder or a project (``kind`` is ``'folders'`` or ``'projects'``); ``parent`` is what Asset Search
@@ -478,6 +479,14 @@ class FakeAssets:
             display_name=display_name, asset_type=ASSET_TYPES[kind],
             parent_full_resource_name=f'//cloudresourcemanager.googleapis.com/{parent}' if parent else '',
             project=f'projects/{project_number}' if project_number else '', organization=f'organizations/{organization}' if organization else ''))
+
+    def number_parents(self, parent):
+        """``{'projects/<number>'}`` for a ``projects/<id>`` parent whose project was added with a number: a listing under the project ID
+        returns the assets the inventory names by project number too, as the API does (v20.1: the per-project checks list this way)."""
+        if not parent.startswith('projects/'):
+            return set()
+        name = f'//cloudresourcemanager.googleapis.com/{parent}'
+        return {r.project for r in self.resources if r.name == name and getattr(r, 'project', '')}
 
     def add_service_account(self, email, project_id, project_number, folder=None):
         """Adds an ``iam.googleapis.com/ServiceAccount`` search result (v17.1)."""
@@ -510,7 +519,8 @@ class FakeAssets:
 
         class FakeAssetServiceClient:
             def __init__(self, *args, **kwargs):
-                pass
+                if assets.client_error:
+                    raise assets.client_error
 
             def search_all_resources(self, request):
                 assets.requests.append(request)
@@ -526,7 +536,8 @@ class FakeAssets:
                         raise assets.list_errors[asset_type]
                 content = request.get('content_type')
                 wants_iam = str(content).endswith('IAM_POLICY') or content == 2  # v19.3: an IAM_POLICY listing returns the policy assets (those with ``iam_policy``), a RESOURCE one the rest
-                return [a for a in assets.assets if a.asset_type in request['asset_types'] and request['parent'] in a.parents and hasattr(a, 'iam_policy') == wants_iam]
+                parents = {request['parent']} | assets.number_parents(request['parent'])
+                return [a for a in assets.assets if a.asset_type in request['asset_types'] and parents & a.parents and hasattr(a, 'iam_policy') == wants_iam]
 
             def search_all_iam_policies(self, request):
                 assets.iam_queries.append(request['query'])
