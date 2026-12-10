@@ -47,8 +47,8 @@ rows; the scope shard, where they ran over every project one by one, is
 shorter by about a second a project.
 
 v18.8 adds **Serverless Cost Hygiene** (Cost Optimization, its own listing of
-the scope's services, jobs, gen-2 functions and Serverless VPC Access
-connectors, then the Cloud Run v2 and VPC Access APIs per project that has
+each project's services, jobs, gen-2 functions and Serverless VPC Access
+connectors — of the whole scope's until v20.1 — then the Cloud Run v2 and VPC Access APIs per project that has
 any): a workload whose egress goes through a **connector** (its instances bill
 around the clock; Direct VPC egress scales to zero), a connector **no workload
 uses**, and a workload whose Cloud SQL instance sits in **another region**
@@ -58,7 +58,7 @@ import logging
 
 from google.cloud import asset_v1
 
-from app.checks.data_governance import PUBLIC_MEMBERS, PUBLIC_QUERY, project_ids_by_number, public_policy_rows
+from app.checks.data_governance import PUBLIC_MEMBERS, PUBLIC_QUERY, public_policy_rows
 from app.checks.edge_security import api_facts
 from app.checks.gke_operations import ACTION_REQUIRED, INVESTIGATION, write_rows
 from app.checks.gke_security import privileged_roles, roles_of
@@ -791,26 +791,34 @@ def refresh_cost_facts(workloads, connectors, credentials, skipped):
     return workloads, connectors
 
 
-def check_serverless_cost(scope, scope_id, job_id, *, sink):
-    """Writes *Serverless Cost Hygiene*: the scope's services, jobs, gen-2 functions and connectors from the inventory, then each project's
-    from the Cloud Run v2 and VPC Access APIs."""
-    print(f"💸 [{job_id}] Checking {COST_CHECK} under {scope} {scope_id}...")
-    parent = f"{scope}s/{scope_id}"
+def check_serverless_cost(scope, scope_id, job_id, projects, *, sink):
+    """Writes *Serverless Cost Hygiene* for ``projects``: each project's services, jobs, gen-2 functions and connectors from its inventory,
+    then from the Cloud Run v2 and VPC Access APIs.
+
+    A project-level check since v20.1 (ADR-063): it listed the whole scope once and then read the APIs project by project — about 0.3 s a
+    project of the scope shard's time. The inventory names connectors by project number; the project's own number renames them (one
+    project search under the scope did before)."""
+    print(f"💸 [{job_id}] Checking {COST_CHECK} in {len(projects)} projects under {scope} {scope_id}...")
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        grouped = by_kind(list_assets(asset_client, parent, COST_TYPES))
     except Exception as e:
-        logging.error(f"[{job_id}] {COST_CHECK}: could not list under {parent}: {e}")
+        logging.error(f"[{job_id}] {COST_CHECK}: no Asset Inventory client for {scope}s/{scope_id}: {e}")
         sink.write_finding(job_id, COST_CHECK.replace(" ", "_"), {"Check": COST_CHECK, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    skipped = NotChecked(COST_CHECK)
-    workloads, connectors = cost_workloads(grouped), [connector_facts(f) for f in grouped.get("connectors", [])]
-    if any(c["project_id"].isdigit() for c in connectors) or any(w["project_id"].isdigit() for w in workloads.values()):
+    skipped, workloads, connectors = NotChecked(COST_CHECK), {}, []
+    for project in projects:
+        project_id, number = project["projectId"], str(project.get("projectNumber") or "")
         try:
-            workloads, connectors = named_by_id(workloads, connectors, project_ids_by_number(asset_client, parent))
+            grouped = by_kind(list_assets(asset_client, f"projects/{project_id}", COST_TYPES))
         except Exception as e:
-            skipped.add(parent, e, detail="project names: the project search failed; the projects named by number stay so")
+            skipped.add(project_id, e, detail="the inventory listing failed; the project's workloads were not judged")
+            continue
+        found, found_connectors = cost_workloads(grouped), [connector_facts(f) for f in grouped.get("connectors", [])]
+        if number:  # under one project's listing a number is this project's
+            found, found_connectors = named_by_id(found, found_connectors, {number: project_id})
+        workloads.update(found)
+        connectors += found_connectors
     workloads, connectors = refresh_cost_facts(workloads, connectors, credentials, skipped)
     write_rows(sink, job_id, COST_CHECK, serverless_cost_rows(workloads, connectors), COST_ALL_CLEAR)
     skipped.write(sink, job_id)

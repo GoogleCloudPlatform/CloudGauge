@@ -701,42 +701,48 @@ def test_check_serverless_cost_end_to_end(gcp, monkeypatch):
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: apis[name])
     sink = Sink()
-    sl.check_serverless_cost('organization', '987654321', JOB, sink=sink)
+    sl.check_serverless_cost('organization', '987654321', JOB, PROJECTS, sink=sink)
     record = sink.by_check()[sl.COST_CHECK]
     assert record['Status'] == IR and [(r['Workload'], r['Issue']) for r in record['Finding']] == [('api', 'Serverless VPC Access connector.'), ('old-conn', 'Idle connector.')]
-    assert inventory.requests[0]['asset_types'] == sl.COST_TYPES and sink.not_checked() == []
+    assert [(r['parent'], r['asset_types']) for r in inventory.requests] == [(f'projects/{PROJECT}', sl.COST_TYPES)] and sink.not_checked() == []  # v20.1: per project
     assert [c[0] for c in apis['run'].calls] == ['services', 'jobs'] and apis['vpcaccess'].parents == [f'projects/{PROJECT}/locations/{REGION}']
     # The APIs are the copy of record: api moved to Direct VPC egress and old-conn was deleted — the inventory still shows both.
     apis['run'] = RunApi(services=[{**v2_service('api', account=DEDICATED), 'template': {'serviceAccount': DEDICATED, 'vpcAccess': {'networkInterfaces': [{'network': 'vpc-main', 'subnetwork': 'run-subnet'}]}}}, v2_service('web')],
                          jobs=[{'name': f'projects/{PROJECT}/locations/{REGION}/jobs/nightly', 'template': {'template': {'serviceAccount': DEDICATED}}}])
     apis['vpcaccess'] = VpcAccessApi(connectors=[connector_asset().resource.data])
     sink = Sink()
-    sl.check_serverless_cost('organization', '987654321', JOB, sink=sink)
+    sl.check_serverless_cost('organization', '987654321', JOB, PROJECTS, sink=sink)
     record = sink.by_check()[sl.COST_CHECK]
     assert [(r['Workload'], r['Issue']) for r in record['Finding']] == [('conn-main', 'Idle connector.')]  # nothing routes through it any more
     # Refused reads: the inventory's copy stands, said under Projects not checked.
     apis['run'] = RunApi(error=RuntimeError('run down'))
     apis['vpcaccess'] = VpcAccessApi(error=RuntimeError('vpcaccess down'))
     sink = Sink()
-    sl.check_serverless_cost('folder', '42', JOB, sink=sink)
+    sl.check_serverless_cost('folder', '42', JOB, PROJECTS, sink=sink)
     assert [(r['Workload'], r['Issue']) for r in sink.by_check()[sl.COST_CHECK]['Finding']] == [('api', 'Serverless VPC Access connector.'), ('old-conn', 'Idle connector.')]
     assert [(r['Project'], r['Reason']) for r in sink.not_checked()] == [(PROJECT, 'run down'), (PROJECT, 'vpcaccess down')]
     assert sink.not_checked()[0]['Skipped check'].startswith(f'{sl.COST_CHECK} (Cloud Run services and jobs: the API read failed')
     # Nothing serverless at all: the all-clear row, no API call.
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: Inventory([]))
     sink = Sink()
-    sl.check_serverless_cost('project', PROJECT, JOB, sink=sink)
+    sl.check_serverless_cost('project', PROJECT, JOB, PROJECTS, sink=sink)
     assert sink.by_check()[sl.COST_CHECK] == {'Check': sl.COST_CHECK, 'Status': C, 'Finding': [{'Status': sl.COST_ALL_CLEAR}]}
-    # The listing failing: an Error record.
+    # A project whose listing fails: its line under Projects not checked (v20.1). No client at all: an Error record.
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: Inventory(error=RuntimeError('inventory down')))
     sink = Sink()
-    sl.check_serverless_cost('project', PROJECT, JOB, sink=sink)
-    assert sink.by_check()[sl.COST_CHECK] == {'Check': sl.COST_CHECK, 'Status': 'Error', 'Finding': [{'Error': 'inventory down'}]}
+    sl.check_serverless_cost('project', PROJECT, JOB, PROJECTS, sink=sink)
+    assert sink.by_check()[sl.COST_CHECK]['Status'] == C
+    assert [(r['Project'], r['Skipped check'], r['Reason']) for r in sink.not_checked()] == [(PROJECT, f"{sl.COST_CHECK} (the inventory listing failed; the project's workloads were not judged)", 'inventory down')]
+    monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: (_ for _ in ()).throw(RuntimeError('no credentials')))
+    sink = Sink()
+    sl.check_serverless_cost('project', PROJECT, JOB, PROJECTS, sink=sink)
+    assert sink.by_check()[sl.COST_CHECK] == {'Check': sl.COST_CHECK, 'Status': 'Error', 'Finding': [{'Error': 'no credentials'}]}
 
 
-def test_serverless_cost_is_catalogued_scope_level_and_new():
-    assert CATEGORY_MAP[sl.COST_CHECK] == 'Cost Optimization' and sl.COST_CHECK not in RESHAPED_CHECKS and sl.COST_CHECK in registry.SCOPE_LEVEL_CHECKS
+def test_serverless_cost_is_catalogued_per_project_and_new():
+    assert CATEGORY_MAP[sl.COST_CHECK] == 'Cost Optimization' and sl.COST_CHECK not in RESHAPED_CHECKS and sl.COST_CHECK not in registry.SCOPE_LEVEL_CHECKS  # v20.1: per project
     assert sl.COST_CHECK in [spec.name for spec in registry.build_check_plan('project', PROJECT, JOB, [], [], [])]
+    assert sl.COST_CHECK in [spec.name for spec in registry.project_check_plan('organization', '1', JOB, [{'projectId': PROJECT}], [], [])]
 
 
 def test_check_serverless_cost_names_projects_by_id_when_the_inventory_names_them_by_number(gcp, monkeypatch):
@@ -744,22 +750,18 @@ def test_check_serverless_cost_names_projects_by_id_when_the_inventory_names_the
     secrets): the row named the number, and a workload's short reference could not meet the connector's key."""
     api = with_template_annotations(service('api', account=DEDICATED), {CONNECTOR_KEY: 'conn-main'})
     numbered = connector_asset(project=NUMBER)
-    projects = {('cloudresourcemanager.googleapis.com/Project',): [SimpleNamespace(name=f'//cloudresourcemanager.googleapis.com/projects/{PROJECT}', project=f'projects/{NUMBER}')]}
-    inventory = Inventory([api, numbered, connector_asset('old-conn', project=NUMBER)], resources=projects)
+    inventory = Inventory([api, numbered, connector_asset('old-conn', project=NUMBER)])
     apis = {'run': RunApi(error=RuntimeError('run down')), 'vpcaccess': VpcAccessApi(error=RuntimeError('vpcaccess down'))}  # the inventory's copy stands
     monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(sl.gcp, 'api_build', lambda name, version, **kwargs: apis[name])
     sink = Sink()
-    sl.check_serverless_cost('project', PROJECT, JOB, sink=sink)
+    sl.check_serverless_cost('project', PROJECT, JOB, PROJECTS, sink=sink)
     rows = sink.by_check()[sl.COST_CHECK]['Finding']
     assert [(r['Project'], r['Workload'], r['Issue']) for r in rows] == [(PROJECT, 'api', 'Serverless VPC Access connector.'), (PROJECT, 'old-conn', 'Idle connector.')]
     assert rows[1]['Fix'] == f'gcloud compute networks vpc-access connectors delete old-conn --region={REGION} --project={PROJECT}'
     assert [r['project_id'] for r in (sl.connector_facts(sl.by_kind([numbered])['connectors'][0]),)] == [NUMBER]  # before the renaming
-    assert inventory.searches[-1]['asset_types'] == ['cloudresourcemanager.googleapis.com/Project']
-    # The project search failing: the numbers stay, said under Projects not checked.
-    inventory = Inventory([api, numbered], resource_error=RuntimeError('search down'))
-    monkeypatch.setattr(sl.gcp, 'asset_client', lambda credentials=None: inventory)
+    assert all(s['asset_types'] != ['cloudresourcemanager.googleapis.com/Project'] for s in inventory.searches)  # v20.1: the project's own number renames; no project search
+    # A project without a known number: the numbers stay.
     sink = Sink()
-    sl.check_serverless_cost('project', PROJECT, JOB, sink=sink)
-    assert [(r['Project'], r['Workload']) for r in sink.by_check()[sl.COST_CHECK]['Finding']] == [(PROJECT, 'api'), (NUMBER, 'conn-main')]
-    assert sink.not_checked()[0]['Skipped check'].startswith(f'{sl.COST_CHECK} (project names: the project search failed')
+    sl.check_serverless_cost('project', PROJECT, JOB, [{'projectId': PROJECT}], sink=sink)
+    assert [(r['Project'], r['Workload']) for r in sink.by_check()[sl.COST_CHECK]['Finding']] == [(PROJECT, 'api'), (NUMBER, 'conn-main'), (NUMBER, 'old-conn')]
