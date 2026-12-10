@@ -205,8 +205,8 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
         CheckSpec("Reliability & Resilience", CAPACITY_SIGNALS_CHECK, check_capacity_signals, (scope_id, all_projects, job_id)),
         CheckSpec("Operational Excellence & Observability", QUOTA_RECOMMENDATIONS_CHECK, check_quota_recommendations, (scope_id, all_projects, job_id)),
         CheckSpec("Security & Identity", IAM_CHECK, check_iam_recommendations, (scope, scope_id, all_projects, job_id)),
-        # v17.1: the SSRF chain
-        CheckSpec("Security & Identity", CREDENTIAL_EXPOSURE_CHECK, check_gke_security, (scope, scope_id, job_id)),
+        # v17.1: the SSRF chain (the five GKE records per project since v20.1, ADR-063)
+        CheckSpec("Security & Identity", CREDENTIAL_EXPOSURE_CHECK, check_gke_security, (scope, scope_id, job_id, all_projects)),
         CheckSpec("Security & Identity", IMPERSONATION_CHECK, check_service_account_impersonation, (scope, scope_id, job_id)),
         CheckSpec("Security & Identity", VPC_SC_CHECK, check_vpc_sc_coverage, (scope, scope_id, job_id)),
         # v18.1: two checks every scope runs on the scope itself
@@ -310,7 +310,7 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
 SCOPE_LEVEL_CHECKS = frozenset({
     "Organization Policies", "Organization IAM Policy", "Security Command Center Status",
     "Organization Audit Logging", "Essential Contacts", DATA_ACCESS_CHECK, RESILIENCE_CHECK,
-    SNAPSHOT_SPRAWL_CHECK, SQL_VERSIONS_CHECK, CREDENTIAL_EXPOSURE_CHECK, IMPERSONATION_CHECK, VPC_SC_CHECK,
+    SNAPSHOT_SPRAWL_CHECK, SQL_VERSIONS_CHECK, IMPERSONATION_CHECK, VPC_SC_CHECK,  # GKE Credential Exposure went to the project shards in v20.1
     UPGRADE_READINESS_CHECK,  # v18.2: two listings under the scope
     HYBRID_CHECK, EDGE_CHECK, DNS_CHECK, FLOW_LOGS_CHECK, PEERING_NAT_CHECK,  # v18.3: one listing each
     BIGQUERY_CHECK, SQL_FLAGS_CHECK, ALLOYDB_CHECK, KMS_CHECK, API_KEYS_CHECK,  # v18.4: one listing each

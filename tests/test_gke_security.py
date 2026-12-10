@@ -287,11 +287,11 @@ def test_the_check_writes_the_five_findings_from_one_listing(gcp):
     gcp.discovery.apis['securitycenter'] = FakeScc(ctd={'legacy': 'DISABLED'}, etd={'p1': 'DISABLED'})
     gcp.discovery.apis['cloudresourcemanager'] = FakeCrm(audit={'p2': [{'service': 'allServices', 'auditLogConfigs': [{'logType': 'DATA_READ'}, {'logType': 'DATA_WRITE'}]}]})
     sink = Sink()
-    check_gke_security('organization', '987654321', JOB, sink=sink)
+    check_gke_security('organization', '987654321', JOB, [{'projectId': 'p1', 'projectNumber': '111'}, {'projectId': 'p2', 'projectNumber': '222'}, {'projectId': 'p3'}], sink=sink)
     findings = sink.by_check()
     assert set(findings) == set(GKE_SECURITY_CHECKS)
-    # One listing under the organization; one IAM search per node account.
-    assert [r['parent'] for r in gcp.assets.list_requests] == ['organizations/987654321']
+    # One listing per project (v20.1); one IAM search per node account, under the scope.
+    assert [r['parent'] for r in gcp.assets.list_requests] == ['projects/p1', 'projects/p2', 'projects/p3']
     assert gcp.assets.iam_queries == ['policy:"111-compute@developer.gserviceaccount.com"', 'policy:"gke-nodes@p1.iam.gserviceaccount.com"']
     credential = findings[CREDENTIAL_EXPOSURE_CHECK]
     assert credential['Status'] == 'Action Required' and len(credential['Finding']) == 1
@@ -352,11 +352,21 @@ def test_resilience_issues_name_zonal_control_planes_and_single_zone_pools():
 
 
 def test_the_check_reports_a_failed_listing_and_partial_failures(gcp):
+    P1 = [{'projectId': 'p1', 'projectNumber': '111'}]
     gcp.assets.list_errors[CLUSTER_ASSET] = core_exceptions.PermissionDenied('no cloudasset.assets.listResource')
     sink = Sink()
-    check_gke_security('project', 'p1', JOB, sink=sink)
-    assert all(record['Status'] == 'Error' and 'listResource' in record['Finding'][0]['Error'] for record in sink.by_check().values())
-    assert set(sink.by_check()) == set(GKE_SECURITY_CHECKS)
+    check_gke_security('project', 'p1', JOB, P1, sink=sink)
+    # v20.1: a project whose listing fails is a line under every finding's Projects not checked; the findings stand all clear.
+    assert set(sink.by_check()) == set(GKE_SECURITY_CHECKS) and {record['Status'] for record in sink.by_check().values()} == {'Compliant'}
+    assert [(row['Project'], row['Skipped check']) for row in sink.not_checked()] == [
+        ('p1', f"{check} (the inventory listing failed; the project's clusters were not judged)") for check in GKE_SECURITY_CHECKS]
+    assert all('listResource' in row['Reason'] for row in sink.not_checked())
+    # No Asset Inventory client at all: the findings' Error.
+    gcp.assets.client_error = RuntimeError('no credentials')
+    sink = Sink()
+    check_gke_security('project', 'p1', JOB, P1, sink=sink)
+    assert set(sink.by_check()) == set(GKE_SECURITY_CHECKS) and all(record['Status'] == 'Error' and record['Finding'][0]['Error'] == 'no credentials' for record in sink.by_check().values())
+    gcp.assets.client_error = None
     # The roles of a node account that cannot be searched, and SCC settings that cannot be read, land on Projects not checked.
     gcp.assets.list_errors.clear()
     add_cluster(gcp, cluster('c', nodePools=[pool()], workloadIdentityConfig=None))
@@ -364,7 +374,7 @@ def test_the_check_reports_a_failed_listing_and_partial_failures(gcp):
     gcp.discovery.apis['securitycenter'] = FakeScc(error=core_exceptions.PermissionDenied('no settings'))
     gcp.discovery.apis['cloudresourcemanager'] = FakeCrm()
     sink = Sink()
-    check_gke_security('project', 'p1', JOB, sink=sink)
+    check_gke_security('project', 'p1', JOB, P1, sink=sink)
     findings = sink.by_check()
     assert findings[CREDENTIAL_EXPOSURE_CHECK]['Finding'][0]['Roles'] == 'not read'
     assert findings[CREDENTIAL_EXPOSURE_CHECK]['Status'] == 'Investigation Recommended'
@@ -382,6 +392,6 @@ def test_all_clear_rows_when_every_cluster_is_hardened(gcp):
     gcp.discovery.apis['securitycenter'] = FakeScc()
     gcp.discovery.apis['cloudresourcemanager'] = FakeCrm(audit={'p1': [{'service': 'container.googleapis.com', 'auditLogConfigs': [{'logType': 'DATA_READ'}, {'logType': 'DATA_WRITE'}]}]})
     sink = Sink()
-    check_gke_security('folder', '42', JOB, sink=sink)
+    check_gke_security('folder', '42', JOB, [{'projectId': 'p1', 'projectNumber': '111'}], sink=sink)
     assert {record['Status'] for record in sink.by_check().values()} == {'Compliant'}
     assert gcp.assets.iam_queries == []  # Autopilot: no node accounts to look up

@@ -386,7 +386,7 @@ def test_runner_runs_the_scope_level_checks_when_there_is_no_project(scope, scop
     # v17: Snapshot Sprawl and Cloud SQL Extended Support look at the scope too; an organization or folder has IAM
     # recommendations of its own (the scope half of the split check). v17.1: the three SSRF-chain checks are scope-level.
     scope_level = ['Organization Policies', registry.RESILIENCE_CHECK, 'Snapshot Sprawl', 'Cloud SQL Extended Support',
-                   'GKE Credential Exposure', 'Service Account Impersonation', 'VPC Service Controls Coverage',
+                   'Service Account Impersonation', 'VPC Service Controls Coverage',  # v17.1 (GKE Credential Exposure ran here until v20.1)
                    'Essential Contacts', 'Data Access Audit Logs', 'GKE Upgrade Readiness',  # v18.1: the contacts and audit pair; v18.2: GKE upgrade readiness
                    'Hybrid Connectivity', 'Load Balancer Edge', 'DNS Posture', 'VPC Flow Logs', 'VPC Peering & Cloud NAT',  # v18.3: the network edge
                    'BigQuery Governance', 'Cloud SQL Flags', 'AlloyDB Posture', 'KMS Keys', 'API Keys',  # v18.4: data governance
@@ -402,7 +402,7 @@ def test_runner_runs_the_scope_level_checks_when_there_is_no_project(scope, scop
     split_halves = ['Privileged Grants', 'Custom Roles With IAM Powers']  # v18.7: the scope halves of the two split checks, in every scope
     sa_half = ['Service Account Activity Signals']  # v19.1: the organization's or folder's own Admin Activity entries — a project scan has no scope half
     if scope == 'organization':
-        assert ran[:35] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
+        assert ran[:34] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
     elif scope == 'folder':
         assert ran == scope_level + ['Open Firewall Rules', 'IAM Least Privilege'] + split_halves + sa_half  # the split halves: firewall policies (v18.3), the folder's IAM recommendations
     else:

@@ -16,8 +16,9 @@
 An SSRF in an internet-facing pod reaches the node's metadata server, steals the
 token of the node's service account, replays it from outside and drives a public
 control plane. Each link is a cluster or node-pool setting this module reads from
-one Cloud Asset Inventory listing of ``container.googleapis.com/Cluster`` under
-the scanned scope (a scope-level check) and judges with pure functions:
+a Cloud Asset Inventory listing of ``container.googleapis.com/Cluster`` per
+project (a project-level check since v20.1, ADR-063; one listing of the whole
+scope before) and judges with pure functions:
 
 - **GKE Credential Exposure** (``credential_rows``): per node pool, whether pods
   reach the GCE metadata server or the GKE metadata server, the node service
@@ -41,7 +42,9 @@ the scanned scope (a scope-level check) and judges with pure functions:
 
 Autopilot clusters: nodes are Google-managed (GKE metadata server, Shielded
 nodes, COS), so the node-pool rows do not apply to them. Every finding reaches a
-verdict or an all-clear row; a listing that fails is the findings' Error.
+verdict or an all-clear row; a project whose listing fails is a line under each
+finding's *Projects not checked*; no Asset Inventory client at all is the
+findings' Error.
 """
 import logging
 import re
@@ -378,14 +381,14 @@ def account_roles(asset_client, parent, account):
     return roles
 
 
-def roles_of(asset_client, parent, account, skipped, detail="roles of {account}: the IAM search failed"):
+def roles_of(asset_client, parent, account, skipped, detail="roles of {account}: the IAM search failed", project_id=None):
     """:func:`account_roles` with the backoff on a 429 (v20.1: the per-project checks search from twenty-five shards at a time), or
-    ``None`` when the search failed for good — noted under ``skipped`` (a ``NotChecked``) against ``parent`` with ``detail``."""
+    ``None`` when the search failed for good — noted under ``skipped`` (a ``NotChecked``) against ``project_id`` or ``parent`` with ``detail``."""
     failed = []
 
     def note(error):
         failed.append(error)
-        skipped.add(parent, error, detail=detail.format(account=account))
+        skipped.add(project_id or parent, error, detail=detail.format(account=account))
     roles = call_api_with_backoff(lambda: account_roles(asset_client, parent, account), context_message=f"roles of {account}", on_error=note)
     return None if failed else roles
 
@@ -413,21 +416,31 @@ def list_cluster_facts(asset_client, parent):
     return [fact for fact in facts if (fact["data"].get("status") or "RUNNING") not in ("STOPPING", "DEGRADED_STOPPING")]
 
 
-def check_gke_security(scope, scope_id, job_id, *, sink):
-    """The four GKE security findings from one Asset Inventory listing of the scope's clusters (v17.1)."""
-    print(f"🛡️ [{job_id}] Checking GKE security posture under {scope} {scope_id}...")
+def check_gke_security(scope, scope_id, job_id, projects, *, sink):
+    """The five GKE findings for ``projects``, from one Asset Inventory listing of each project's clusters (v17.1; a project-level check
+    since v20.1, ADR-063 — one listing of the whole scope and then the per-cluster and per-project reads one by one before, about 0.26 s a
+    project of the scope shard's time). Same reads per project, same rows."""
+    project_ids = [p["projectId"] for p in projects]
+    print(f"🛡️ [{job_id}] Checking GKE security posture in {len(project_ids)} projects under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        facts = list_cluster_facts(asset_client, parent)
     except Exception as e:
-        logging.error(f"[{job_id}] GKE security posture: could not list the clusters under {parent}: {e}")
+        logging.error(f"[{job_id}] GKE security posture: no Asset Inventory client for {parent}: {e}")
         for check in GKE_SECURITY_CHECKS:
             _write_error(sink, job_id, check, e)
         return
+    not_listed = {check: NotChecked(check) for check in GKE_SECURITY_CHECKS}  # a project whose listing failed, under every finding
+    facts = []
+    for project_id in project_ids:
+        try:
+            facts += list_cluster_facts(asset_client, f"projects/{project_id}")
+        except Exception as e:
+            for collector in not_listed.values():
+                collector.add(project_id, e, detail="the inventory listing failed; the project's clusters were not judged")
 
-    # 1. Credential exposure: the roles of every node account, one search each.
+    # 1. Credential exposure: the roles of every node account, one search each under the scope.
     skipped = NotChecked(CREDENTIAL_EXPOSURE_CHECK)
     roles_by_account = {}
     for fact in facts:
@@ -437,15 +450,12 @@ def check_gke_security(scope, scope_id, job_id, *, sink):
             account, _ = node_service_account(pool, fact["project_number"])
             if account in roles_by_account:
                 continue
-            try:
-                roles_by_account[account] = account_roles(asset_client, parent, account)
-            except Exception as e:
-                roles_by_account[account] = None
-                skipped.add(fact["project_id"], e, detail=f"roles of {account}")
+            roles_by_account[account] = roles_of(asset_client, parent, account, skipped, detail="roles of {account}", project_id=fact["project_id"])
     rows = [row for fact in facts for row in credential_rows(fact, roles_by_account)]
     _write_rows(sink, job_id, CREDENTIAL_EXPOSURE_CHECK, rows,
                 "Every node pool serves its pods the GKE metadata server and runs as a least-privilege service account.")
     skipped.write(sink, job_id)
+    not_listed[CREDENTIAL_EXPOSURE_CHECK].write(sink, job_id)
 
     # 2. Control plane exposure.
     rows = []
@@ -455,6 +465,7 @@ def check_gke_security(scope, scope_id, job_id, *, sink):
                          "Fix": cluster_update(fact, flags), "_status": status})
     _write_rows(sink, job_id, CONTROL_PLANE_CHECK, rows,
                 "No cluster exposes its control plane: private endpoints or authorized networks, RBAC only, no client certificates.")
+    not_listed[CONTROL_PLANE_CHECK].write(sink, job_id)
 
     # 3. Node hardening.
     rows = []
@@ -465,6 +476,7 @@ def check_gke_security(scope, scope_id, job_id, *, sink):
     _write_rows(sink, job_id, NODE_HARDENING_CHECK, rows,
                 "Every cluster is VPC-native with private, Shielded, COS nodes (Secure Boot and integrity monitoring on), network policy "
                 "enforcement, intra-node visibility, Binary Authorization, posture scanning and secrets encryption; no alpha cluster.")
+    not_listed[NODE_HARDENING_CHECK].write(sink, job_id)
 
     # 4. Threat detection and logging.
     skipped = NotChecked(THREAT_DETECTION_CHECK)
@@ -509,6 +521,7 @@ def check_gke_security(scope, scope_id, job_id, *, sink):
     _write_rows(sink, job_id, THREAT_DETECTION_CHECK, rows,
                 "Container and Event Threat Detection cover every cluster; workload and system logs and data-access audit logs are on.")
     skipped.write(sink, job_id)
+    not_listed[THREAT_DETECTION_CHECK].write(sink, job_id)
 
     # 5. Cluster resilience (Reliability, v17.3): zonal control planes and single-zone node pools, the footprint
     #    Incident Exposure meets GKE incidents with.
@@ -520,3 +533,4 @@ def check_gke_security(scope, scope_id, job_id, *, sink):
             rows.append({"Project": fact["project_id"], "Cluster": fact["name"], "Location": fact["location"], "Node Pool": pool or "(control plane)",
                          "Issue": issue, "Fix": fix, "_status": "Action Required"})
     _write_rows(sink, job_id, CLUSTER_RESILIENCE_CHECK, rows, "No zonal control planes or single-zone node pools found.")
+    not_listed[CLUSTER_RESILIENCE_CHECK].write(sink, job_id)

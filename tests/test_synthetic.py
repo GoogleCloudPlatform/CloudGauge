@@ -252,9 +252,9 @@ def test_scan_completes_against_the_synthetic_organization(gcp, scope):
     # sink into a dataset, bucket or topic in scope, and the synthetic organization's own sink writes outside it.
     # v19: one more (Exposed Privileged VMs' instances, firewall rules and policies); SCC's findings and services come through REST.
     # v19.3: four more (Organization Policy Exceptions' policies and hierarchy; Bucket Logging's buckets and projects — its IAM policies are the iamPolicy listing).
-    # v20.1: four fewer (Serverless Exposure, Synthetic and SLO Coverage, VM Service Accounts and Serverless Cost Hygiene list per project — ADR-063).
-    assert by_method.get('asset.listAssets(org)', 0) == (27 if scope == 'organization' else 0)  # v18.5: the identity checks search instead
-    assert by_method.get('asset.listAssets(folder)', 0) == (27 if scope == 'folder' else 0)
+    # v20.1: five fewer (Serverless Exposure, Synthetic and SLO Coverage, VM Service Accounts, Serverless Cost Hygiene and the GKE security posture list per project — ADR-063).
+    assert by_method.get('asset.listAssets(org)', 0) == (26 if scope == 'organization' else 0)  # v18.5: the identity checks search instead
+    assert by_method.get('asset.listAssets(folder)', 0) == (26 if scope == 'folder' else 0)
     assert by_method.get('asset.listAssets(iamPolicy)', 0) == (1 if scope == 'organization' else 2)  # v19.3: a folder or project scan reads the containers above it too
     assert by_method.get('accesscontextmanager.servicePerimeters.list', 0) == 1
     metrics = provider.metrics.snapshot()
@@ -450,10 +450,10 @@ def test_offline_harness_runs_a_sharded_scan(gcp, tmp_path, capsys):
     assert sharding['aggregation_attempts'] == 1 and sharding['sweeps'] == 1 and sharding['dispatch_seconds'] >= 0
     assert [d['path'] for d in sharding['deliveries']][-2:] == ['/run-aggregation', '/sweep']
     scope = sharding['scope_shard']
-    assert scope['status'] == 'success' and scope['unfinished_checks'] == [] and len(scope['check_seconds']) == 44  # every scope-level check, timed (v20.1: four checks moved to the project shards — ADR-063)
+    assert scope['status'] == 'success' and scope['unfinished_checks'] == [] and len(scope['check_seconds']) == 43  # every scope-level check, timed (v20.1: five checks moved to the project shards — ADR-063)
     assert list(scope['check_seconds'].values()) == sorted(scope['check_seconds'].values(), reverse=True)  # slowest first
     project = sharding['project_check_seconds']
-    assert len(project) == 39 and all(stats['shards'] == 3 and stats['max'] >= stats['median'] >= 0 for stats in project.values())
+    assert len(project) == 40 and all(stats['shards'] == 3 and stats['max'] >= stats['median'] >= 0 for stats in project.values())
     assert sharding['rate_limited'] == {}  # no --error-rate: nothing injected
     assert result['report']['error_checks'] == [] and result['results_bucket']['deletes'] > 50  # the shards' files were cleaned up
     sharded = (tmp_path / 'organization-7-seed42-shards3.csv').read_text()
