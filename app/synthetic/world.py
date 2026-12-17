@@ -373,6 +373,17 @@ class SupportCase:
 
 
 @dataclass(frozen=True)
+class PostQuantum:
+    """v20.2: what the post-quantum rules read (``provider._pqc_assets``, and the edge fixtures it decorates)."""
+    key_exchange: str  # the edge HTTPS proxy's SSL policy when the edge is "https-modern": "default" | "deferred" | "tls13" (RESTRICTED, TLS 1.3, ENABLED)
+    tls_fields: bool  # the armored edge backend service logs tls.protocol and tls.cipher
+    certificate_key: str  # the key of the edge certificate (when the edge serves a self-managed one): "rsa2048" | "rsa3072" | "p256" | "p384"
+    cm_certificate: str  # a Certificate Manager certificate: "none" | "self-p256" | "self-p384" | "managed"
+    authority: str  # a Certificate Authority Service CA: "none" | "rsa2048" | "p384" | "kms" (its key a listed Cloud KMS version) | "disabled" (no keySpec, judged by its certificate)
+    key_versions: tuple  # extra Cloud KMS keys on ring-main, by fixture name: "wrap-key" (RSA decrypt) | "mac-key" (HMAC-SHA1) | "pq-sign" (ML-DSA) | "old-sign" (destroyed)
+
+
+@dataclass(frozen=True)
 class ProjectProfile:
     index: int
     project_id: str
@@ -446,6 +457,7 @@ class ProjectProfile:
     findings: Findings = None  # v19
     detection: Detection = None  # v19.1
     support: tuple = ()  # v19.2: SupportCase per open case
+    post_quantum: PostQuantum = None  # v20.2
 
     @property
     def project_number(self):
@@ -874,6 +886,14 @@ class SyntheticOrg:
                         product=rng.choice(["Compute Engine", "Kubernetes Engine", "Cloud SQL", "BigQuery", "Networking"]))
             for _ in range(rng.choice([0, 0, 0, 0, 1, 1, 2, 4])))
 
+        # v20.2 (drawn last again): what the post-quantum records read — the edge policy's key-exchange setting, the certificate keys, a CA, the KMS versions.
+        post_quantum = PostQuantum(
+            key_exchange=rng.choice(["default", "default", "deferred", "tls13"]), tls_fields=_chance(rng, 0.3),
+            certificate_key=rng.choice(["rsa2048", "rsa2048", "p256", "rsa3072", "p384"]),
+            cm_certificate=rng.choice(["none", "none", "none", "self-p256", "self-p384", "managed"]),
+            authority=rng.choice(["none", "none", "none", "rsa2048", "p384", "kms", "disabled"]),
+            key_versions=tuple(name for name, probability in (("wrap-key", 0.25), ("mac-key", 0.15), ("pq-sign", 0.2), ("old-sign", 0.2)) if _chance(rng, probability)))
+
         return ProjectProfile(
             index=index, project_id=project_id, display_name=f"Synthetic Project {index}",
             folder_id=self.folder_of(index), denied=denied, osconfig_disabled=osconfig_disabled,
@@ -897,7 +917,7 @@ class SyntheticOrg:
             unprotected_buckets=unprotected_buckets, sink_buckets=sink_buckets, retention_buckets=retention_buckets, proxy_subnet=proxy_subnet,
             gke_auto_repair=gke_auto_repair, project_audit_configs=project_audit_configs, project_contact=project_contact,
             gke_operations=gke_operations, network_edge=network_edge, data_governance=data_governance, posture=posture, serverless=serverless, privileges=privileges,
-            cost_levers=cost_levers, observability=observability, findings=findings, detection=detection, support=support,
+            cost_levers=cost_levers, observability=observability, findings=findings, detection=detection, support=support, post_quantum=post_quantum,
         )
 
     # --- the synthetic billing export (v18.8) ---

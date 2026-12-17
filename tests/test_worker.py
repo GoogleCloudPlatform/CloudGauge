@@ -337,6 +337,7 @@ COMMON_CHECKS = [
     'check_platform_footprint', 'check_gke_activity', 'check_sa_signals',  # v19.1
     'check_support_cases',  # v19.2
     'check_org_policy_exceptions', 'check_bucket_logging',  # v19.3
+    'check_post_quantum',  # v20.2
 ]
 PINNED_CHECK_PLAN = {
     # An organization scan adds the organization's own checks, and reads Advisory Notifications from the organization.
@@ -349,11 +350,11 @@ PINNED_CHECK_PLAN = {
 
 @pytest.mark.parametrize('scope, scope_id', [('organization', SCOPE_ID), ('folder', '42'), ('project', 'web-prod')])
 def test_the_check_plan_is_pinned(scope, scope_id):
-    """The plan runs exactly these check functions, in this order (``PINNED_CHECK_PLAN``): 77 for an organization,
-    74 for a folder or a project. Adding, renaming or retiring a check changes this list and is a release note."""
+    """The plan runs exactly these check functions, in this order (``PINNED_CHECK_PLAN``): 78 for an organization,
+    75 for a folder or a project. Adding, renaming or retiring a check changes this list and is a release note."""
     names = [spec.func.__name__ for spec in registry.build_check_plan(scope, scope_id, JOB_ID, PROJECTS, [], ['global'])]
     assert names == PINNED_CHECK_PLAN[scope]
-    assert len(names) == len(set(names)) == (77 if scope == 'organization' else 74)
+    assert len(names) == len(set(names)) == (78 if scope == 'organization' else 75)
 
 
 def test_runner_passes_location_discovery_failures_to_the_plan(monkeypatch):
@@ -398,11 +399,12 @@ def test_runner_runs_the_scope_level_checks_when_there_is_no_project(scope, scop
                    'SCC Active Findings', 'Exposed Privileged VMs',  # v19: SCC's findings under the scope; the instances, firewall rules and policies
                    'Platform Footprint',  # v19.1: the inventory under the scope (the two detection records read per project; the SA one has a scope half below)
                    'Support Cases',  # v19.2: the open support cases under the scope (two records)
-                   'Organization Policy Exceptions', 'Bucket Logging']  # v19.3: the policies set under the scope; the buckets, projects and IAM policies under it
+                   'Organization Policy Exceptions', 'Bucket Logging',  # v19.3: the policies set under the scope; the buckets, projects and IAM policies under it
+                   'Post-Quantum Key Exchange']  # v20.2: one inventory read under the scope (two records: Post-Quantum Signatures)
     split_halves = ['Privileged Grants', 'Custom Roles With IAM Powers']  # v18.7: the scope halves of the two split checks, in every scope
     sa_half = ['Service Account Activity Signals']  # v19.1: the organization's or folder's own Admin Activity entries — a project scan has no scope half
     if scope == 'organization':
-        assert ran[:34] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
+        assert ran[:35] == scope_level + ['Organization IAM Policy'] and registry.MISCELLANEOUS_CHECK in ran and 'IAM Least Privilege' in ran and ran[-3:] == split_halves + sa_half
     elif scope == 'folder':
         assert ran == scope_level + ['Open Firewall Rules', 'IAM Least Privilege'] + split_halves + sa_half  # the split halves: firewall policies (v18.3), the folder's IAM recommendations
     else:

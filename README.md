@@ -22,11 +22,11 @@ Final results are delivered as an interactive **HTML report** (an Overview, a on
 
 ## What it checks
 
-CloudGauge scans an organization, a folder or a project across five domains, modeled after the Google Cloud Architecture Framework — 101 checks and briefings, each with a verdict (**Action Required**, *Investigation Recommended*, *Informational*, *Compliant*) and, wherever the check knows it, the exact `gcloud` line that fixes what it found. Checks that cannot run are reported as errors next to the score, never hidden. The catalogue, check by check: [docs/checks.md](docs/checks.md).
+CloudGauge scans an organization, a folder or a project across five domains, modeled after the Google Cloud Architecture Framework — 103 checks and briefings, each with a verdict (**Action Required**, *Investigation Recommended*, *Informational*, *Compliant*) and, wherever the check knows it, the exact `gcloud` line that fixes what it found. Checks that cannot run are reported as errors next to the score, never hidden. The catalogue, check by check: [docs/checks.md](docs/checks.md).
 
 | Category | Checks | What it covers |
 |---|---|---|
-| [Security & Identity](docs/checks.md#security--identity) | 48 | Organization policies and the exceptions below them, IAM at every level, keys and impersonation, the GKE and serverless attack surface, the network edge, data governance, Security Command Center's findings and detectors, seven days of audit-log activity. |
+| [Security & Identity](docs/checks.md#security--identity) | 50 | Organization policies and the exceptions below them, IAM at every level, keys and impersonation, the GKE and serverless attack surface, the network edge, data governance, Security Command Center's findings and detectors, seven days of audit-log activity, post-quantum readiness. |
 | [Cost Optimization](docs/checks.md#cost-optimization) | 12 | Idle and overprovisioned resources, commitments, cost-allocation labels, storage lifecycle, snapshot sprawl, the spend briefing and anomalies from the billing export, the log and serverless cost levers. |
 | [Reliability & Resilience](docs/checks.md#reliability--resilience) | 20 | Essential Contacts, Service Health incidents and the exposure to them, Cloud SQL and AlloyDB resilience, GKE hygiene, upgrade readiness and supported versions, certificates, hybrid connectivity, capacity. |
 | [Operational Excellence & Observability](docs/checks.md#operational-excellence--observability) | 19 | Audit logging and log routing, alert coverage and notification channels, OS Config coverage, GKE observability, flow logs, Network Analyzer, quotas, the platform footprint, support cases. |

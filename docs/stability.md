@@ -193,7 +193,7 @@ A check's columns are its own: under [the rule](#the-rule) a check's rows may ga
 
 The `Check` values a scan can write — the `Check` column of the CSV, `check_name` in the export, the name a report page shows — grouped by report category, from `app/checks/categories.py` (`CATEGORY_MAP`, in its order) and `app/checks/registry.py`. Four names are retired and kept only so that the *Changes since last scan* card can read the summaries older releases stored; eight are the registry's plan names, which the runner writes only as the Error record of a check that raised. Neither kind is counted in the headings.
 
-**Security & Identity** (51 names)
+**Security & Identity** (53 names)
 
 * Critical Org-Level Roles
 * Public Org-Level Access
@@ -242,6 +242,8 @@ The `Check` values a scan can write — the `Check` column of the CSV, `check_na
 * GKE Control Plane Activity
 * Service Account Activity Signals
 * Organization Policy Exceptions
+* Post-Quantum Key Exchange
+* Post-Quantum Signatures
 * Organization Policies
 * ~~Organization IAM Policy Check~~ — retired; kept so the Changes card can read the summaries older releases stored
 * Advisory Notifications
