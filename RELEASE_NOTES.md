@@ -8,8 +8,22 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.1.0`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.1.1`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.1.1 — The dependencies of mid-December
+
+A maintenance release: the month's second dependency group. No change to the checks, the roles,
+the API or the stability surface; the first week of v20.1.0's scheduled scans ran clean (seven days,
+no error record, the two new zonal clusters of 12 December caught as real findings).
+
+### Dependencies
+
+- The group of 14 December (Dependabot #45): `google-genai` 3.6.1 → 3.7.0 (a minor: new Interactions
+  and Agents surfaces, a Developer-API fix — nothing on the `generate_content` path the executive
+  summary and *Draft fixes* use; both exercised on the canary), `google-auth` 2.63.1 → 2.63.3,
+  `google-api-python-client` 2.202.0 → 2.203.0, `google-cloud-storage` 3.17.2 → 3.17.3. The suite ran
+  green under the new pins before the merge, in a fresh environment and inside the image (ADR-062).
 
 ## v20.1.0 — The scope shard measured and unloaded
 
