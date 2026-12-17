@@ -57,6 +57,7 @@ from googleapiclient.errors import HttpError
 from app.checks.cost import COST_RECOMMENDERS
 from app.checks.network import NETWORK_INSIGHT_TYPES
 from app.services import rate_limits
+from app.synthetic.certificates import P256_PEM, P384_PEM, PEM_BY_KEY, RSA_2048_PEM
 from app.synthetic.world import (ADVISORY_TYPES, BEST_PRACTICES_CSV, GKE_CHANNEL_MINORS, GKE_MINORS, GKE_VERSIONS, HOST_PROJECT,
                                  INCIDENTS, ORG_ADVISORIES, ORG_IAM_RECOMMENDATION, PROJECT_ADVISORY, QUOTA_METRICS, REGIONS,
                                  SyntheticOrg, gke_version)
@@ -1444,6 +1445,7 @@ class SyntheticGcp:
             found += self._hierarchy_assets([profile], None, asset_types, with_folders=False)
             found += self._org_policy_assets([profile], [], asset_types, with_org=False)
             found += self._storage_assets(profile, asset_types)
+            found += self._pqc_assets(profile, asset_types)
             return found
         # Folder- or organization-wide listing: one pass over the projects in scope.
         folder_id = parent.split("/", 1)[1] if parent.startswith("folders/") else None
@@ -1467,6 +1469,7 @@ class SyntheticGcp:
             found += self._serverless_assets(profile, asset_types)
             found += self._observability_assets(profile, asset_types)
             found += self._firewall_assets(profile, asset_types)
+            found += self._pqc_assets(profile, asset_types)
         self.call("asset", "listAssets(folder)" if folder_id else "listAssets(org)", pages=max(1, math.ceil(len(found) / PAGE_SIZE)))
         return found
 
@@ -1517,6 +1520,54 @@ class SyntheticGcp:
             add(f"folders/{fid}", self._ancestors(folder_id=fid), f"folders/{fid}")
         for p in profiles:
             add(f"projects/{p.project_number}", self._ancestors(p), f"projects/{p.project_id}")
+        return found
+
+    def _pqc_assets(self, profile, asset_types):
+        """v20.2: what the post-quantum records read beyond the edge fixtures — a Certificate Manager certificate, a Certificate Authority Service CA
+        and the project's Cloud KMS key versions (the two keys of ``_governance_assets`` plus the ``PostQuantum`` extras), as ``list_assets`` shows them."""
+        pq, project_id, number = profile.post_quantum, profile.project_id, profile.project_number
+        if pq is None:
+            return []
+        region = profile.subnets[0][1] if profile.subnets else "us-central1"
+        found = []
+
+        def asset(service, path, data):
+            found.append(SimpleNamespace(name=f"//{service}.googleapis.com/projects/{project_id}/{path}",
+                                         resource=SimpleNamespace(data=data, parent=f"//cloudresourcemanager.googleapis.com/projects/{number}")))
+
+        if pq.cm_certificate != "none" and "certificatemanager.googleapis.com/Certificate" in asset_types:
+            name = f"projects/{project_id}/locations/global/certificates/cm-cert"
+            if pq.cm_certificate == "managed":
+                data = {"name": name, "managed": {"domains": [f"app.{project_id}.example"], "state": "ACTIVE"}, "pemCertificate": P256_PEM, "expireTime": _iso(-60)}
+            else:
+                data = {"name": name, "selfManaged": {}, "pemCertificate": P256_PEM if pq.cm_certificate == "self-p256" else P384_PEM, "sanDnsnames": [f"app.{project_id}.example"], "expireTime": _iso(-200)}
+            asset("certificatemanager", "locations/global/certificates/cm-cert", data)
+        ring = f"projects/{project_id}/locations/{region}/keyRings/ring-main"
+        if pq.authority != "none" and "privateca.googleapis.com/CertificateAuthority" in asset_types:
+            name = f"projects/{project_id}/locations/{region}/caPools/pool-main/certificateAuthorities/ca-main"
+            data = {"name": name, "type": "SELF_SIGNED", "tier": "DEVOPS", "state": "DISABLED" if pq.authority == "disabled" else "ENABLED", "lifetime": "315360000s"}
+            if pq.authority == "rsa2048":
+                data["keySpec"] = {"algorithm": "RSA_PKCS1_2048_SHA256"}
+            elif pq.authority == "p384":
+                data["keySpec"] = {"algorithm": "EC_P384_SHA384"}
+            elif pq.authority == "kms":
+                data["keySpec"] = {"cloudKmsKeyVersion": f"{ring}/cryptoKeys/ca-key/cryptoKeyVersions/1"}
+            else:  # an older, disabled CA: no keySpec in the inventory copy, the CA certificate carries the key
+                data["pemCaCertificates"] = [RSA_2048_PEM]
+            asset("privateca", f"locations/{region}/caPools/pool-main/certificateAuthorities/ca-main", data)
+        if "cloudkms.googleapis.com/CryptoKeyVersion" in asset_types:
+            g = profile.data_governance
+            versions = []
+            if g is not None and g.kms != "none":  # the two keys _governance_assets lists, one enabled version each
+                versions += [("data-key", "1", "GOOGLE_SYMMETRIC_ENCRYPTION", "ENABLED"), ("signing-key", "1", "EC_SIGN_P256_SHA256", "ENABLED")]
+            if pq.authority == "kms":
+                versions.append(("ca-key", "1", "EC_SIGN_P384_SHA384", "ENABLED"))
+            extras = {"wrap-key": ("RSA_DECRYPT_OAEP_2048_SHA256", "ENABLED"), "mac-key": ("HMAC_SHA1", "ENABLED"), "pq-sign": ("PQ_SIGN_ML_DSA_65", "ENABLED"),
+                      "old-sign": ("EC_SIGN_P256_SHA256", "DESTROYED")}
+            versions += [(name, "1", *extras[name]) for name in pq.key_versions if name in extras]
+            for key_name, number_, algorithm, state in versions:
+                asset("cloudkms", f"locations/{region}/keyRings/ring-main/cryptoKeys/{key_name}/cryptoKeyVersions/{number_}",
+                      {"name": f"{ring}/cryptoKeys/{key_name}/cryptoKeyVersions/{number_}", "algorithm": algorithm, "state": state, "protectionLevel": "SOFTWARE", "createTime": _iso(100)})
         return found
 
     def _storage_assets(self, profile, asset_types):
@@ -1697,7 +1748,8 @@ class SyntheticGcp:
         if s.certificate == "managed-failed":
             return {**data, "type": "MANAGED", "managed": {"domains": [f"www.{project_id}.example"], "status": "PROVISIONING_FAILED", "domainStatus": {f"www.{project_id}.example": "FAILED_NOT_VISIBLE"}}}
         days = {"fine": -300, "expiring": -12, "expired": 4}[s.certificate]  # _iso counts days ago: negative = in the future
-        return {**data, "type": "SELF_MANAGED", "subjectAlternativeNames": [f"www.{project_id}.example"], "expireTime": _iso(days)}
+        pem = PEM_BY_KEY[profile.post_quantum.certificate_key] if profile.post_quantum else RSA_2048_PEM  # v20.2: the key the signature rules read
+        return {**data, "type": "SELF_MANAGED", "subjectAlternativeNames": [f"www.{project_id}.example"], "expireTime": _iso(days), "certificate": pem}
 
     def _serverless_assets(self, profile, asset_types):
         """The project's serverless and edge-security assets (v18.6): Cloud Run services and a job, a function, the serverless NEG and the
@@ -1947,10 +1999,17 @@ class SyntheticGcp:
                                                                      **({"sslPolicy": f"{compute}/global/sslPolicies/modern-tls"} if edge.lb == "https-modern" else {}),
                                                                      **({"sslCertificates": [f"{compute}/global/sslCertificates/edge-cert"]} if certificate != "none" else {})})
         if edge.lb == "https-modern" and "compute.googleapis.com/SslPolicy" in asset_types:
-            asset("compute", "global/sslPolicies/modern-tls", {"name": "modern-tls", "selfLink": f"{compute}/global/sslPolicies/modern-tls", "profile": "MODERN", "minTlsVersion": "TLS_1_2"})
+            pq = profile.post_quantum.key_exchange if profile.post_quantum else "default"  # v20.2: the policy's key-exchange setting and floor
+            asset("compute", "global/sslPolicies/modern-tls", {"name": "modern-tls", "selfLink": f"{compute}/global/sslPolicies/modern-tls",
+                                                            "profile": "RESTRICTED" if pq == "tls13" else "MODERN", "minTlsVersion": "TLS_1_3" if pq == "tls13" else "TLS_1_2",
+                                                            "postQuantumKeyExchange": {"deferred": "DEFERRED", "tls13": "ENABLED"}.get(pq, "DEFAULT")})
+        if edge.lb != "none" and "compute.googleapis.com/UrlMap" in asset_types:  # v20.2: the map both proxies point at
+            asset("compute", "global/urlMaps/edge-map", {"name": "edge-map", "selfLink": f"{compute}/global/urlMaps/edge-map", "defaultService": f"{compute}/global/backendServices/edge-bes"})
         if edge.lb != "none" and "compute.googleapis.com/BackendService" in asset_types:
             armored = edge.lb == "https-modern"
-            asset("compute", "global/backendServices/edge-bes", {"name": "edge-bes", "loadBalancingScheme": "EXTERNAL", "protocol": "HTTP", "logConfig": {"enable": armored},
+            tls_fields = armored and profile.post_quantum is not None and profile.post_quantum.tls_fields  # v20.2
+            asset("compute", "global/backendServices/edge-bes", {"name": "edge-bes", "loadBalancingScheme": "EXTERNAL", "protocol": "HTTP", "selfLink": f"{compute}/global/backendServices/edge-bes",
+                                                                "logConfig": {"enable": armored, **({"optionalMode": "CUSTOM", "optionalFields": ["tls.protocol", "tls.cipher"]} if tls_fields else {})},
                                                                 **({"securityPolicy": f"{compute}/global/securityPolicies/edge"} if armored else {})})
         if edge.dns_zone != "none" and "dns.googleapis.com/ManagedZone" in asset_types:
             config = {"none": {}, "plain": {"state": "off"}, "signed": {"state": "on", "defaultKeySpecs": [{"algorithm": "ecdsap256sha256", "keyType": "keySigning"}]},

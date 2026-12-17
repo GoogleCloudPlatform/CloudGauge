@@ -106,6 +106,7 @@ CATEGORY_MAP = {
     "Platform Footprint": "Operational Excellence & Observability", "GKE Control Plane Activity": "Security & Identity", "Service Account Activity Signals": "Security & Identity",
     "Support Cases": "Operational Excellence & Observability", "Case Hygiene": "Operational Excellence & Observability",  # v19.2: one search, two records
     "Organization Policy Exceptions": "Security & Identity", "Bucket Logging": "Operational Excellence & Observability",  # v19.3
+    "Post-Quantum Key Exchange": "Security & Identity", "Post-Quantum Signatures": "Security & Identity",  # v20.2: one inventory read, two records
 
     # B2: error results. These names are only written when a check fails; the
     # legacy map left them out, so failures silently disappeared from the report.

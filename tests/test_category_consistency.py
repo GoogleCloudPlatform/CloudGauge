@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.checks import (capacity, categories, cost, data_governance, edge_security, gke_operations, gke_security, identity_hygiene, network, network_edge, registry,
+from app.checks import (capacity, categories, cost, data_governance, edge_security, gke_operations, gke_security, identity_hygiene, network, network_edge, pqc, registry,
                         reliability, runner, secrets, security, serverless, spend, vm_hardening)
 from app.checks.categories import CATEGORY_MAP, categorize_findings
 
@@ -42,6 +42,7 @@ DYNAMIC_NAMES = {
     ('identity_hygiene.py', 'check'): identity_hygiene.IDENTITY_CHECKS,  # v18.5: the Error rows of the two records
     ('serverless.py', 'check'): serverless.SERVERLESS_CHECKS,  # v18.6: the Error rows of the two records
     ('edge_security.py', 'check'): edge_security.EDGE_SECURITY_CHECKS,  # v18.6: the Error rows of the two records
+    ('pqc.py', 'check'): pqc.PQC_CHECKS,  # v20.2: the Error rows of the two records
     ('secrets.py', 'check'): secrets.SECRET_CHECKS,  # v18.7: the Error rows of the two records
     ('spend.py', 'check'): spend.SPEND_CHECKS,  # v18.8: the two records of the spend check share the writers
     ('network.py', 'check_name'): network.NETWORK_INSIGHT_TYPES,

@@ -26,6 +26,7 @@ from app.checks.capacity import COMMITMENTS_BRIEFING, SIGNALS_CHECK, check_capac
 from app.checks.gke_security import CREDENTIAL_EXPOSURE_CHECK, check_gke_security
 from app.checks.impersonation import IMPERSONATION_CHECK, check_service_account_impersonation
 from app.checks.perimeters import VPC_SC_CHECK, check_vpc_sc_coverage
+from app.checks.pqc import KEY_EXCHANGE_CHECK, check_post_quantum
 from app.checks.cost import (
     LABELS_CHECK,
     LIFECYCLE_CHECK,
@@ -283,6 +284,9 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
         CheckSpec("Security & Identity", ORG_POLICY_EXCEPTIONS_CHECK, check_org_policy_exceptions, (scope, scope_id, job_id)),
         # v19.3: who could tell who read a bucket — usage logging per bucket, Data Access logs for storage at the project and above (three listings).
         CheckSpec("Operational Excellence & Observability", BUCKET_LOGGING_CHECK, check_bucket_logging, (scope, scope_id, job_id)),
+        # v20.2: post-quantum readiness — Post-Quantum Key Exchange + Post-Quantum Signatures from one inventory read under the scope (the edge,
+        # the certificates, the certificate authorities, the KMS key versions); no per-project call (ADR-064).
+        CheckSpec("Security & Identity", KEY_EXCHANGE_CHECK, check_post_quantum, (scope, scope_id, job_id)),
     ]
 
     if scope == 'organization':
@@ -323,6 +327,7 @@ SCOPE_LEVEL_CHECKS = frozenset({
     FOOTPRINT_CHECK,  # v19.1: one all-types search under the scope (the two detection records read per project; the SA one is split)
     SUPPORT_BRIEFING,  # v19.2: one cases.search under the scope (two records: Case Hygiene)
     ORG_POLICY_EXCEPTIONS_CHECK, BUCKET_LOGGING_CHECK,  # v19.3: the policies set under the scope + its folders and projects; the buckets, projects and IAM policies under it
+    KEY_EXCHANGE_CHECK,  # v20.2: one inventory read under the scope (two records: Post-Quantum Signatures)
 })
 # The checks that do both: scope-wide work plus per-project work. Shards split them
 # with keyword flags: the scope shard runs the first set, the project shards the second
