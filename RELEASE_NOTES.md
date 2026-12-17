@@ -8,8 +8,80 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.1.1`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.2.0`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.2.0 — Post-quantum readiness
+
+Two new records, from the inventory alone, that tell a classical **key exchange** apart from a classical
+**signature** — because only the first can be harvested today. *Harvest now, decrypt later* is the reason to
+look: traffic or data protected by a classical key exchange or encryption key can be recorded now and read once
+a cryptographically relevant quantum computer exists; a classical signature (a certificate, a certificate authority,
+a signing key) cannot be forged until that computer exists, so it is a 2030-ish planning item (NIST IR 8547
+deprecates the classical signature algorithms after 2030 and disallows them after 2035; NSA's CNSA 2.0 names
+RSA-3072 and P-384 as the transition floor and ML-DSA after it). No new role, API or variable; one dependency
+already installed (`cryptography`, through `google-auth`) is now named in `requirements.txt`. Decision record:
+ADR-064. The rule set follows the post-quantum readiness checks of `pqc-safepilot` (Apache-2.0), re-implemented
+over Cloud Asset Inventory; no code is copied.
+
+### What the two records say — and do not say
+
+**Post-Quantum Key Exchange** (Security & Identity) is the record that can be Action Required. Google's external
+load balancers negotiate the hybrid X25519MLKEM768 key exchange with TLS 1.3 clients by default since October 2026,
+so the one setting that opts out — an SSL policy with `postQuantumKeyExchange=DEFERRED` — is the Action Required
+row, with the one-line fix. Everything else is about the clients that cannot get it: an external edge that still
+**accepts TLS 1.2** is an Investigation row (the hybrid exchange is TLS 1.3-only; the fix is to measure the TLS 1.3
+share in the load balancer logs, then raise the floor to 1.3 — most edges carry this row today, which is the
+point of the record), and an external HTTPS backend service that does not log the optional `tls.protocol` and
+`tls.cipher` fields is an Informational row, because that share cannot be measured without them. A Cloud KMS key
+with an **enabled** version on a classical decryption or key-agreement algorithm (`RSA_DECRYPT_OAEP_*`,
+`KEM_ECDH_*`) is the harvest case proper — Investigation, the fix a `KEM_XWING` or `ML_KEM_768` successor. One
+Informational line counts the external endpoints that already negotiate the hybrid exchange; Cloud Run, Cloud
+Functions and every other Google-front-end endpoint do so by default and are not listed.
+
+**Post-Quantum Signatures** (Security & Identity) is planning and is never Action Required. A **self-managed
+certificate** (Compute SSL, with the proxies that serve it; Certificate Manager) whose public key is below the
+transition floor — RSA under 3072 bits, ECDSA P-256 — read from the certificate's own PEM in the inventory, is an
+Investigation row whose fix is a reissue at the next renewal (through Certificate Manager for a global load
+balancer: its Compute certificates take RSA-2048 and P-256 only). A **Certificate Authority Service** CA whose key is
+below the floor is Investigation while enabled or staged and Informational once disabled; one at the floor is
+Informational (plan a post-quantum successor when the service offers one); the key is read from the CA's
+`keySpec`, from the Cloud KMS version it names, or from the CA's own certificate when the inventory copy carries
+no `keySpec` (older CAs). A Cloud KMS **signing key** with an enabled classical version is Informational; an
+`HMAC_SHA1` key is Investigation, deprecated regardless of the quantum timeline.
+
+What neither record does: open a connection to any endpoint (what `openssl s_client` on your own machine does
+better), read the load balancer logs for the TLS 1.3 share (a later release, once the visibility row has shown
+which deployments log the fields), scan source code, or judge Google-managed certificates (Google's keys to
+migrate). Keys are judged by their **enabled versions**, never by a key's template: a key whose versions are all
+destroyed or disabled is inert and silent. Post-quantum algorithms (`PQ_SIGN_*`, `ML_KEM_*`, `KEM_XWING`) produce no
+row. Both records read the organization in one inventory call (nine small asset types plus the Cloud KMS key
+versions) and run in the scope shard of a sharded scan — no project is read one by one (ADR-063).
+
+### Added
+
+- **Post-Quantum Key Exchange** and **Post-Quantum Signatures** (`app/checks/pqc.py`), one scope-level check writing
+  two records; the scope shard runs 44 checks, an inline scan 78 (organization) or 75; two names in
+  [docs/stability.md](docs/stability.md#check-names). Every fix line's `gcloud` flag
+  (`--post-quantum-key-exchange`, `--logging-optional-fields`, `--min-tls-version=1.3`, `--default-algorithm=kem-xwing`
+  / `pq-sign-ml-dsa-65`, `--key-algorithm=ec-p384-sha384`) was checked against the current SDK.
+- The synthetic organization draws a post-quantum profile per project (an SSL policy at DEFAULT, DEFERRED or
+  ENABLED/TLS 1.3, the TLS log fields, certificate keys of four kinds, a Certificate Manager certificate, a CA in four
+  shapes, Cloud KMS versions on every algorithm family), with four self-signed fixture certificates in
+  `app/synthetic/certificates.py`.
+- **ADR-064** — post-quantum readiness is judged by harvest relevance, from the inventory alone.
+
+### Verified
+
+Confirmed on a sandbox before the code was written: the inventory's search index carries
+`SslPolicy.postQuantumKeyExchange`, the certificate PEM of Compute SSL and Certificate Manager certificates,
+`CertificateAuthority.keySpec`, `CryptoKeyVersion.algorithm` and `state`, `BackendService.logConfig.optionalMode`
+and `optionalFields` — all within two minutes of creation; an asymmetric KMS key carries no `primary` there, which
+is why versions are read. The canary scanned the real organization with probe resources in place (an SSL policy at
+DEFERRED and one at ENABLED with TLS 1.3, RSA-2048 / RSA-3072 / P-256 certificates, a Certificate Manager certificate,
+a DevOps CA on RSA-2048, Cloud KMS keys on RSA-OAEP, P-256, HMAC-SHA1, ML-DSA-65 and X-Wing): every expected row,
+no other, the destroyed keys and the post-quantum keys silent, the organization read in under three seconds.
+The Security Command Center oracle is unchanged: no Security Health Analytics detector covers any of this.
 
 ## v20.1.1 — The dependencies of mid-December
 
