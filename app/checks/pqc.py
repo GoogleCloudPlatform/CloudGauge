@@ -38,8 +38,8 @@ project, no connection to any endpoint, no source scan (ADR-064):
   migrate and are not judged; post-quantum algorithms (``PQ_SIGN_*``, ``ML_KEM_*``, ``KEM_XWING``) produce no row.
 
 A KMS key is judged by its **enabled versions** (``CryptoKeyVersion``), not by its template: a key whose versions are all destroyed or
-disabled is inert, and an asymmetric key carries no ``primary`` in the inventory. The rule set follows the post-quantum readiness checks
-of ``pqc-safepilot`` (Apache-2.0), re-implemented over the inventory; no code is copied.
+disabled is inert, and an asymmetric key carries no ``primary`` in the inventory. Nothing here opens a connection, reads a log or scans
+source: the records are a reading of settings, kept honest by reading the key material from the certificates' own PEM.
 """
 import logging
 

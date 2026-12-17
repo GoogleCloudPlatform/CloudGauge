@@ -21,8 +21,9 @@ a signing key) cannot be forged until that computer exists, so it is a 2030-ish 
 deprecates the classical signature algorithms after 2030 and disallows them after 2035; NSA's CNSA 2.0 names
 RSA-3072 and P-384 as the transition floor and ML-DSA after it). No new role, API or variable; one dependency
 already installed (`cryptography`, through `google-auth`) is now named in `requirements.txt`. Decision record:
-ADR-064. The rule set follows the post-quantum readiness checks of `pqc-safepilot` (Apache-2.0), re-implemented
-over Cloud Asset Inventory; no code is copied.
+ADR-064. Everything is read from the inventory copies of settings the tool already listed — SSL policies, target
+proxies, backend services, certificates, certificate authorities — plus the Cloud KMS key versions; the key
+material is read from the certificates' own PEM in those copies.
 
 ### What the two records say — and do not say
 
