@@ -8,8 +8,70 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.2.0`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.3.0`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.3.0 — The scope shard past 7,000 projects
+
+A release for large organizations, the slot the roadmap numbered first. After v20.1 the scope shard — the one
+task that runs the organization-level checks — grew at about 0.17 s a project, which put its 20-minute budget
+at roughly 7,000 projects. Measured by **call** rather than by second, three of the four reads behind that growth
+grew for removable reasons and one did not; all four are changed, no row changes for a reader, and the decision
+that covers the one that could only be bounded is **ADR-065**. No new role, API, variable or check name; the
+stability surface is unchanged. The December dependency group rides along.
+
+### What the four reads did, and do now
+
+| Check | At 1,000 synthetic projects, before | Now | How |
+|---|---|---|---|
+| **Cloud Armor Policy Content** (with SSL Certificate Health) | 815 Compute calls from the scope shard — one `aggregatedList` of policies and one of certificates per project that has any | runs **per project**, in the project shards (the v20.1 pattern, ADR-063); the project shards did not grow (median 335 s before and after) | a policy and the backend service that attaches it, a certificate and the proxy that serves it, live in one project |
+| **Duplicate Log Routing** | 1,007 `logging.sinks.list` — one per project for its `_Default` sink | **one** inventory listing of the `LogSink` assets under the scope: 1,009 calls → 11; 171.6 s → **10.6 s** on the deployed run | the inventory names a sink's project by number and carries what the rule reads (`disabled`, exclusions); the aggregated sinks of the organization and folders stay fresh API reads |
+| **Service Account Impersonation** | 396 `roles.get` (one per custom role met) and 189 IAM searches (one per impersonation target) | one `Role` listing for the custom roles' permissions, the targets' roles **twenty principals a search** (`policy:("a" OR "b" …)`): 587 calls → 15; 146.8 s → **24.7 s** | the one scope-wide IAM search was always the right read; only the lookups per role and per target grew |
+| **Platform Footprint** | 3 searches, 486 pages — the all-types search of the inventory, a content search, and the enabled services read a second time | the services come from the all-types search (one search fewer); the all-types search is **bounded** at 400 pages of 500 (200,000 assets, about three minutes at the half-second a page measured); past the budget the projects are still counted in full and a first line, **Counted**, says how much the other lines cover | there is no count API in the inventory, and an organization that indexes millions of assets would otherwise spend the shard's whole budget on one briefing |
+
+### Measured
+
+On the 1,000-project synthetic organization through the deployed sharded path (the same service and settings as
+the v20.1 measurement): the scope shard **178.5 s → 170.4 s**, now the time of one check — Platform Footprint,
+162.8 s, whose harness cost is unchanged by design: the harness never had the redundant third search (the real
+index returns the service assets in the all-types search, checked live, 231 = 231), and the page budget is not
+reached at this size. Behind it the slowest organization-wide reads are GKE Upgrade Readiness (87 s), Container
+Scanning Enabled (84 s) and Hybrid Connectivity (80 s), pure inventory listings at 0.08–0.09 s a project. The
+project shards did not grow (median 335 s, longest 353 s; 338 / 352 before); every status and every pre-existing
+synthetic Error is as before, the two v20.2 records the only new rows. The offline harness agrees: 1,000 projects
+at 150 ms, scan **864 s**, scope shard **177.5 s** (874 / 181 before); 5,000 projects at 0 ms (CPU only), scope shard **55.5 s** (119 before) and the briefing opening with the *Counted* line — about 240,000 assets indexed, 200,000 read; the whole CPU-only scan 635 s against 488, the project shards now carrying Cloud Armor Policy Content and the two v20.2 records.
+
+What that means for sizing: with Platform Footprint bounded at about three minutes whatever the organization, the
+scope shard's growth is the pure listings', so the default `SHARD_TIME_BUDGET_SECONDS` (1,200 s) holds to roughly
+**13,000 projects** and `SHARD_TIME_BUDGET_SECONDS=1800` to about **20,000** — on the harness's densities, as every
+figure in [docs/architecture.md](docs/architecture.md#sizing-for-your-organization) is. Past that, the three
+listings named are the next to shrink, in that order.
+
+### Changed
+
+- **Cloud Armor Policy Content** and **SSL Certificate Health** are project-level checks: each reads its projects'
+  inventory one project at a time and then the Compute API as before, and writes the same rows. The scope shard runs
+  43 checks, a project shard 41; an inline scan the same 78 (organization) or 75. A project the scanner cannot read is
+  a line under *Projects not checked* for the two records, as for every project check.
+- **Duplicate Log Routing** reads the projects' `_Default` sinks from one inventory listing. A project the listing
+  does not carry is counted as storing, as a failed read was; a project the scanner cannot read now comes from the
+  organization-wide copy instead of being counted as storing with a not-checked line.
+- **Service Account Impersonation** reads custom-role permissions from one `Role` listing (a role outside the
+  listing — an organization's role met in a folder scan — still falls back to `roles.get`) and the targets' roles in
+  batches of twenty. The rows are the same; a custom role in a project the scanner cannot read is now judged from the
+  listing rather than left as *custom role (not read)*.
+- **Platform Footprint** reads the enabled services from its all-types search and at most 400 pages of it; above
+  200,000 indexed assets the briefing opens with the *Counted* line, the family lines are partial in the index's order
+  and the Projects line stays exact. Under the budget nothing changes.
+- **ADR-065** — an organization-wide read that cannot move is bounded: a briefing reads a fixed number of pages and
+  says so; a verdict never is.
+
+### Dependencies
+
+- The group of 21 December (Dependabot #51): `google-genai` 3.7.0 → 3.9.0 (two minors on the SDK; the two
+  `generate_content` paths the report uses were exercised on the canary), `google-auth` 2.63.5,
+  `google-api-python-client` 2.204.1, `google-cloud-storage` 3.18.1, `ruff` 0.17.7. The suite ran green under the new
+  pins before the merge, in a fresh environment and inside the image (ADR-062).
 
 ## v20.2.0 — Post-quantum readiness
 
