@@ -1082,7 +1082,12 @@ class SyntheticGcp:
         return {"name": kw["name"], "serviceEnablementState": "ENABLED" if self.world.project(project_id).etd_enabled else "DISABLED"}
 
     def _h_iam_projects_roles_get(self, kw, project_id):
+        """One custom role with its permissions — the same answer the ``roles.list`` fixture and the inventory's ``Role`` asset give for that role
+        (v20.3: one role, one permission set); a role the world does not draw answers as a token-minting role, as before."""
         self.call("iam", "roles.get", project_id=project_id, style="http")
+        for role in self._project_custom_roles(self.world.project(project_id)):
+            if role["name"] == kw["name"]:
+                return dict(role)
         return {"name": kw["name"], "includedPermissions": ["iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.get"]}
 
     def _h_accesscontextmanager_accessPolicies_list(self, kw, project_id):
@@ -1154,7 +1159,13 @@ class SyntheticGcp:
     def _h_iam_projects_roles_list(self, kw, project_id):
         """The project's custom roles (``view=FULL``): the v17.1 token-minting role when the impersonation table binds it, and the v18.7 role."""
         self.call("iam", "projects.roles.list", project_id=project_id, style="http")
-        profile, roles = self.world.project(project_id), []
+        return {"roles": self._project_custom_roles(self.world.project(project_id))}
+
+    @staticmethod
+    def _project_custom_roles(profile):
+        """The project's custom roles as the IAM API and the inventory's ``iam.googleapis.com/Role`` assets both show them (v20.3: Service Account
+        Impersonation reads the permissions from the listing)."""
+        project_id, roles = profile.project_id, []
         if profile.custom_role_bindings:
             roles.append({"name": f"projects/{project_id}/roles/tokenMinter", "title": "token minter", "stage": "GA", "includedPermissions": ["iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.get"]})
         kind = profile.privileges.custom_role if profile.privileges else ""
@@ -1162,7 +1173,14 @@ class SyntheticGcp:
             roles.append({"name": f"projects/{project_id}/roles/{SYNTHETIC_CUSTOM_ROLE}", "title": "deployer", "stage": "GA", "includedPermissions": ["resourcemanager.projects.setIamPolicy", "run.services.update"]})
         elif kind == "retired-bound":
             roles.append({"name": f"projects/{project_id}/roles/{SYNTHETIC_CUSTOM_ROLE}", "title": "deployer", "stage": "DISABLED", "includedPermissions": ["run.services.update"]})
-        return {"roles": roles}
+        return roles
+
+    def _role_assets(self, profile, asset_types):
+        """v20.3: the project's custom roles as ``list_assets`` returns them (``iam.googleapis.com/Role``)."""
+        if "iam.googleapis.com/Role" not in asset_types:
+            return []
+        return [SimpleNamespace(name=f"//iam.googleapis.com/{role['name']}", resource=SimpleNamespace(data=dict(role), parent=f"//cloudresourcemanager.googleapis.com/projects/{profile.project_number}"))
+                for role in self._project_custom_roles(profile)]
 
     def _entitlement(self, profile):
         kind = profile.privileges.pam if profile.privileges else ""
@@ -1442,6 +1460,7 @@ class SyntheticGcp:
             found += self._org_policy_assets([profile], [], asset_types, with_org=False)
             found += self._storage_assets(profile, asset_types)
             found += self._pqc_assets(profile, asset_types)
+            found += self._role_assets(profile, asset_types)
             return found
         # Folder- or organization-wide listing: one pass over the projects in scope.
         folder_id = parent.split("/", 1)[1] if parent.startswith("folders/") else None
@@ -1466,6 +1485,10 @@ class SyntheticGcp:
             found += self._observability_assets(profile, asset_types)
             found += self._firewall_assets(profile, asset_types)
             found += self._pqc_assets(profile, asset_types)
+            found += self._role_assets(profile, asset_types)
+        if "iam.googleapis.com/Role" in asset_types and folder_id is None:  # v20.3: the organization's own custom roles, in an organization listing
+            found += [SimpleNamespace(name=f"//iam.googleapis.com/{role['name']}", resource=SimpleNamespace(data=dict(role), parent=f"//cloudresourcemanager.googleapis.com/organizations/{self.world.org_id}"))
+                      for role in self.world.org_custom_roles()]
         self.call("asset", "listAssets(folder)" if folder_id else "listAssets(org)", pages=max(1, math.ceil(len(found) / PAGE_SIZE)))
         return found
 
@@ -2189,6 +2212,7 @@ class SyntheticGcp:
         folder_id = scope.split("/")[1] if scope.startswith("folders/") else None
         profiles = [self.world.project(scope.split("/", 1)[1])] if scope.startswith("projects/") else self.world.projects(folder_id)
         email = query.split('"')[1] if query.startswith('policy:"') else None
+        emails = set(re.findall(r'"([^"]+)"', query)) if query.startswith("policy:(") else ({email} if email else None)  # v20.3: policy:("a" OR "b" …), the batched form
         results = []
         if email and (email.endswith("@gcp-sa-monitoring-notification.iam.gserviceaccount.com") or email.endswith("@gcp-sa-logging.iam.gserviceaccount.com")):  # v18.9
             results = self._agent_policy_results(profiles, email)
@@ -2234,17 +2258,17 @@ class SyntheticGcp:
         for profile in profiles:
             project_bindings = self._project_policy_bindings(profile)
             common = {"project": f"projects/{profile.project_number}", "organization": f"organizations/{self.world.org_id}", "folders": [f"folders/{profile.folder_id}"]}
-            if email is None:
+            if emails is None:
                 wanted = [b for b in project_bindings if b["role"] in ("roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser", "roles/compute.serviceAgent")
                           or "/roles/" in b["role"]]
             else:
-                wanted = [b for b in project_bindings if f"serviceAccount:{email}" in b["members"]]
+                wanted = [b for b in project_bindings if any(f"serviceAccount:{e}" in b["members"] for e in emails)]
             if wanted:
                 results.append(SimpleNamespace(asset_type="cloudresourcemanager.googleapis.com/Project", resource=f"//cloudresourcemanager.googleapis.com/projects/{profile.project_id}",
                                                policy=SimpleNamespace(bindings=[SimpleNamespace(role=b["role"], members=list(b["members"])) for b in wanted]), **common))
             by_target = {}
             for level, resource, role, member in profile.impersonation_bindings:
-                if level == "service account" and (email is None or email == resource):
+                if level == "service account" and (emails is None or resource in emails):
                     by_target.setdefault(resource, []).append(SimpleNamespace(role=role, members=[member]))
             for target, bindings in by_target.items():
                 results.append(SimpleNamespace(asset_type="iam.googleapis.com/ServiceAccount", resource=f"//iam.googleapis.com/projects/{profile.project_id}/serviceAccounts/{target}",
