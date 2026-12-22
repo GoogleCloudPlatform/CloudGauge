@@ -784,13 +784,9 @@ class SyntheticGcp:
         world marks as a sink destination, and (v18.9) the project's customer sink in the drawn shape."""
         self.call("logging", "sinks.list", project_id=project_id, style="http")
         profile = self.world.project(project_id)
-        levers, observability = profile.cost_levers, profile.observability
+        observability = profile.observability
         buckets = f"logging.googleapis.com/projects/{project_id}/locations"
-        default = {"name": "_Default", "destination": f"{buckets}/global/buckets/_Default", "filter": "NOT LOG_ID(\"cloudaudit.googleapis.com/activity\")"}
-        if levers and levers.debug_exclusion:
-            default["exclusions"] = [{"name": "drop-debug", "filter": "severity=DEBUG"}]
-        if observability and observability.default_disabled:
-            default["disabled"] = True
+        default = self._default_sink(profile)
         sinks = [{"name": "_Required", "destination": f"{buckets}/global/buckets/_Required", "filter": "LOG_ID(\"cloudaudit.googleapis.com/activity\")"}, default]
         sinks += [{"name": f"sink-{i}", "destination": f"storage.googleapis.com/{bucket}", "filter": "severity>=ERROR"} for i, bucket in enumerate(profile.sink_buckets)]
         writer = f"serviceAccount:service-{profile.project_number}@gcp-sa-logging.iam.gserviceaccount.com"
@@ -1921,11 +1917,24 @@ class SyntheticGcp:
         return results
 
     @staticmethod
-    def _sink_assets(profile):
-        """The project's log sinks (v18.1): one per bucket the world marks as a sink destination."""
-        return [SimpleNamespace(name=f"//logging.googleapis.com/projects/{profile.project_id}/sinks/sink-{i}",
-                                resource=SimpleNamespace(data={"name": f"sink-{i}", "destination": f"storage.googleapis.com/{bucket}"}))
-                for i, bucket in enumerate(profile.sink_buckets)]
+    def _default_sink(profile):
+        """The project's ``_Default`` sink as the Logging API and the inventory both show it: a DEBUG exclusion where drawn, disabled where drawn (v18.9)."""
+        levers, observability = profile.cost_levers, profile.observability
+        default = {"name": "_Default", "destination": f"logging.googleapis.com/projects/{profile.project_id}/locations/global/buckets/_Default",
+                   "filter": "NOT LOG_ID(\"cloudaudit.googleapis.com/activity\")"}
+        if levers and levers.debug_exclusion:
+            default["exclusions"] = [{"name": "drop-debug", "filter": "severity=DEBUG"}]
+        if observability and observability.default_disabled:
+            default["disabled"] = True
+        return default
+
+    def _sink_assets(self, profile):
+        """The project's log sinks as the inventory lists them (named by project **number**, as the inventory does): ``_Default`` in the shape the
+        API handler serves (v20.3: Duplicate Log Routing reads it here) and one per bucket the world marks as a sink destination (v18.1)."""
+        owner = f"//logging.googleapis.com/projects/{profile.project_number}"
+        return [SimpleNamespace(name=f"{owner}/sinks/_Default", resource=SimpleNamespace(data=self._default_sink(profile)))] + [
+            SimpleNamespace(name=f"{owner}/sinks/sink-{i}", resource=SimpleNamespace(data={"name": f"sink-{i}", "destination": f"storage.googleapis.com/{bucket}"}))
+            for i, bucket in enumerate(profile.sink_buckets)]
 
     def _edge_assets(self, profile, asset_types):
         """The project's network-edge assets (v18.3) for the asset types asked: its ``vpc-main`` network and subnets, a legacy network,

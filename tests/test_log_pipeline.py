@@ -428,24 +428,36 @@ def test_check_duplicate_routing_end_to_end(gcp):
     central = sink('all-logs', f'logging.googleapis.com/projects/{P}/locations/global/buckets/central', '', includeChildren=True)
     gcp.discovery.apis['logging'] = FakeLogging(sinks={org: [central, sink('audit', BUCKET_DEST, AUDIT, includeChildren=True)], 'folders/1061': [],
                                                        f'projects/{P}': [{'name': '_Default'}], f'projects/{P2}': [{'name': '_Default', 'disabled': True}]})
+    # v20.3: the projects' _Default sinks come from one LogSink listing (named by project number, as the inventory names them), not one sinks.list per project.
+    gcp.assets.add_asset('logging.googleapis.com/LogSink', f'//logging.googleapis.com/projects/{N}/sinks/_Default', {'name': '_Default', 'destination': f'logging.googleapis.com/projects/{P}/locations/global/buckets/_Default'}, project_number=N)
+    gcp.assets.add_asset('logging.googleapis.com/LogSink', f'//logging.googleapis.com/projects/{N2}/sinks/_Default', {'name': '_Default', 'disabled': True}, project_number=N2)
+    gcp.assets.add_asset('logging.googleapis.com/LogSink', f'//logging.googleapis.com/projects/{N}/sinks/audit-copy', {'name': 'audit-copy', 'destination': BUCKET_DEST}, project_number=N)
     s = Sink()
     check_duplicate_routing('organization', ORG, JOB, sink=s)
     record = s.by_check()[DUPLICATE_ROUTING_CHECK]
     assert record['Status'] == 'Investigation Recommended'
     assert [(r['Sink'], r['Projects'], r['Issue']) for r in record['Finding']] == [('all-logs', 1, 'Logs stored twice.'), ('all-logs', '', '_Required streams stored again.'), ('audit', '', '_Required streams stored again.')]
-    assert gcp.discovery.apis['logging'].sink_parents == [org, 'folders/1061', f'projects/{P}', f'projects/{P2}']
+    assert gcp.discovery.apis['logging'].sink_parents == [org, 'folders/1061']  # no per-project read any more
+    assert [r['asset_types'] for r in gcp.assets.list_requests] == [['logging.googleapis.com/LogSink']]
     # No aggregated bucket sink: the projects are not read; a folder scan lists the folder (the search includes it once).
     gcp.discovery.apis['logging'] = FakeLogging(sinks={'folders/1061': [sink('bq', f'bigquery.googleapis.com/projects/{P}/datasets/d', '', includeChildren=True)]})
     s = Sink()
     check_duplicate_routing('folder', '1061', JOB, sink=s)
     assert s.by_check()[DUPLICATE_ROUTING_CHECK] == {'Check': DUPLICATE_ROUTING_CHECK, 'Status': 'Compliant', 'Finding': [{'Status': lp.DUPLICATE_ALL_CLEAR}]}
     assert gcp.discovery.apis['logging'].sink_parents == ['folders/1061']
-    # A project scan reads the project's sinks alone; a folder whose sinks cannot be listed is noted; a project whose _Default cannot be read counts as storing.
-    gcp.discovery.apis['logging'] = FakeLogging(sinks={org: [central]}, sink_errors={'folders/1061': RuntimeError('folder down'), f'projects/{P2}': RuntimeError('project down')})
+    # A folder whose sinks cannot be listed is noted; the inventory's copy of a project's _Default decides, and a project the listing does not carry
+    # counts as storing; a listing that fails counts every project as storing and says so once.
+    gcp.discovery.apis['logging'] = FakeLogging(sinks={org: [central]}, sink_errors={'folders/1061': RuntimeError('folder down')})
+    s = Sink()
+    check_duplicate_routing('organization', ORG, JOB, sink=s)
+    assert [(r['Sink'], r['Projects']) for r in s.by_check()[DUPLICATE_ROUTING_CHECK]['Finding']] == [('all-logs', 1), ('all-logs', '')]
+    assert [(r['Project'], r['Reason']) for r in s.not_checked()] == [('folders/1061', 'folder down')]
+    gcp.assets.list_errors['logging.googleapis.com/LogSink'] = RuntimeError('listing down')
     s = Sink()
     check_duplicate_routing('organization', ORG, JOB, sink=s)
     assert [(r['Sink'], r['Projects']) for r in s.by_check()[DUPLICATE_ROUTING_CHECK]['Finding']] == [('all-logs', 2), ('all-logs', '')]
-    assert [(r['Project'], r['Reason']) for r in s.not_checked()] == [('folders/1061', 'folder down'), (P2, 'project down')]
+    assert [(r['Project'], r['Reason']) for r in s.not_checked()] == [('folders/1061', 'folder down'), (org, 'listing down')]
+    gcp.assets.list_errors.clear()
     gcp.assets.error = RuntimeError('search down')
     s = Sink()
     check_duplicate_routing('organization', ORG, JOB, sink=s)
