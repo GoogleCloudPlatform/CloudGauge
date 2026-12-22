@@ -20,6 +20,7 @@ import time (the Gemini client factory).
 import copy
 import io
 import json
+import re
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
@@ -544,9 +545,9 @@ class FakeAssets:
                 if assets.iam_error:
                     raise assets.iam_error
                 query = request['query']
-                if query.startswith('policy:"'):  # the policies that mention one member
-                    email = query.split('"')[1]
-                    return [p for p in assets.iam_policies if any(f'serviceAccount:{email}' in b.members for b in p.policy.bindings)]
+                if query.startswith('policy:"') or query.startswith('policy:("'):  # the policies that mention one member, or (v20.3) any of a batch
+                    emails = re.findall(r'"([^"]+)"', query)
+                    return [p for p in assets.iam_policies if any(f'serviceAccount:{email}' in b.members for b in p.policy.bindings for email in emails)]
                 return list(assets.iam_policies)
 
         return FakeAssetServiceClient

@@ -40,6 +40,7 @@ import logging
 import re
 
 from app.checks.gke_security import PRIVILEGED_ROLES, RESOURCE_LEVELS, privileged_roles
+from app.checks.network_edge import list_assets
 from app.checks.not_checked import NotChecked
 from app.config import SCOPES
 from app.services import gcp
@@ -69,6 +70,62 @@ GOOGLE_MANAGED = re.compile(r"^(service-\d+@|\d+@(cloudservices|cloudbuild)\.gse
 KUBERNETES_MEMBER = re.compile(r"^serviceAccount:(?P<pool>[^\[]+)\[(?P<namespace>[^/\]]+)/(?P<account>[^\]]+)\]$")
 SENSITIVE_NAMESPACES = ("kube-system",)
 MAX_TARGET_LOOKUPS = 200
+ROLE_ASSET = "iam.googleapis.com/Role"  # v20.3: custom roles with their permissions, one listing instead of one roles.get per role
+TARGETS_PER_SEARCH = 20  # v20.3: principals per batched IAM search (``policy:("a" OR "b" …)``) instead of one search per target
+
+
+def targets_to_look_up(grouped_items):
+    """The targets :func:`impersonation_rows` will ask the roles of, in its order and within ``MAX_TARGET_LOOKUPS`` (one lookup per target per
+    entry, cached or not, as the loop counts them) — so a caller can fetch them in batches before the loop."""
+    wanted, lookups = [], 0
+    for (level, _resource, member, _path, _role), entry in grouped_items:
+        kind = member_kind(member)
+        if level == SERVICE_ACCOUNT_LEVEL and kind in ("kubernetes", "service account", "federated", "federated pool", "public", "domain", "other"):
+            for target in sorted(set(entry["targets"])):
+                if lookups >= MAX_TARGET_LOOKUPS:
+                    return wanted
+                lookups += 1
+                wanted.append(target)
+    return wanted
+
+
+def batched_target_roles(asset_client, parent, emails, skipped, *, per_search=TARGETS_PER_SEARCH):
+    """``{email: {roles}}`` at the resource levels, from one IAM search per ``per_search`` principals (``policy:("a" OR "b" …)``, which the
+    search accepts); an email the results never name has no roles. A batch whose search fails is left out of the map, so the per-target
+    fallback still runs for its emails."""
+    found = {}
+    emails = sorted(set(emails))
+    for start in range(0, len(emails), per_search):
+        batch = emails[start:start + per_search]
+        query = "policy:(" + " OR ".join(f'"{email}"' for email in batch) + ")"
+        try:
+            results = list(asset_client.search_all_iam_policies(request={"scope": parent, "query": query, "page_size": 500}))
+        except Exception as e:
+            skipped.add(parent, e, detail=f"the roles of {len(batch)} impersonation targets (one batched search); read one by one instead")
+            continue
+        for email in batch:
+            found.setdefault(email, set())
+        members = {f"serviceAccount:{email}": email for email in batch}
+        for result in results:
+            if getattr(result, "asset_type", "") not in RESOURCE_LEVELS:
+                continue
+            for binding in getattr(getattr(result, "policy", None), "bindings", None) or []:
+                for member in list(getattr(binding, "members", None) or []):
+                    if member in members:
+                        found[members[member]].add(getattr(binding, "role", ""))
+    return found
+
+
+def custom_role_permissions(asset_client, parent):
+    """``{role name: {permissions}}`` for the custom roles under ``parent`` from one ``Role`` listing (the inventory copy carries
+    ``includedPermissions``); a role outside the listing (an organization's role met in a folder scan) falls back to ``roles.get``."""
+    found = {}
+    for asset in list_assets(asset_client, parent, [ROLE_ASSET]):
+        data = getattr(getattr(asset, "resource", None), "data", None) or {}
+        name = str(data.get("name") or str(getattr(asset, "name", "") or "").split("//iam.googleapis.com/", 1)[-1])
+        if name:
+            found[name] = set(data.get("includedPermissions") or [])
+    return found
 
 
 def is_google_managed(email):
@@ -185,8 +242,9 @@ def project_id_of(result):
     return resource.split("/projects/", 1)[1].split("/", 1)[0] if "/projects/" in resource else target_project(result)
 
 
-def impersonation_rows(results, inventory, permissions_of_custom_role, roles_of_target, *, organization_scan):
-    """The check's rows from the IAM search ``results`` and the service-account ``inventory`` (an :class:`Inventory`)."""
+def impersonation_rows(results, inventory, permissions_of_custom_role, roles_of_target, *, organization_scan, prefetch=None):
+    """The check's rows from the IAM search ``results`` and the service-account ``inventory`` (an :class:`Inventory`). ``prefetch(emails)``,
+    when given, is called once with every target the loop will look up (v20.3: the check fetches their roles in batches)."""
     grouped = {}
     for result in results:
         level, resource = resource_of(result)
@@ -211,7 +269,12 @@ def impersonation_rows(results, inventory, permissions_of_custom_role, roles_of_
                     grouped[key]["targets"].append(resource)
     rows, lookups = [], 0
     order = {"organization": 0, "folder": 1, "project": 2, SERVICE_ACCOUNT_LEVEL: 3}
-    for (level, resource, member, path, role), entry in sorted(grouped.items(), key=lambda item: (order.get(item[0][0], 9), item[0])):
+    ordered = sorted(grouped.items(), key=lambda item: (order.get(item[0][0], 9), item[0]))
+    if prefetch is not None:
+        wanted = targets_to_look_up(ordered)
+        if wanted:
+            prefetch(wanted)
+    for (level, resource, member, path, role), entry in ordered:
         kind = member_kind(member)
         targets = sorted(set(entry["targets"]))
         target_roles = set()
@@ -293,11 +356,20 @@ def check_service_account_impersonation(scope, scope_id, job_id, *, sink):
         return
     skipped = NotChecked(IMPERSONATION_CHECK)
     custom_roles, target_roles = {}, {}
-    iam = None
+    iam, listed_roles = None, None
 
     def permissions_of_custom_role(role):
-        nonlocal iam
+        nonlocal iam, listed_roles
         if role not in custom_roles:
+            if listed_roles is None:  # v20.3: one Role listing under the scope on the first custom role met, instead of one roles.get per role
+                try:
+                    listed_roles = custom_role_permissions(asset_client, parent)
+                except Exception as e:
+                    listed_roles = {}
+                    logging.warning(f"[{job_id}] {IMPERSONATION_CHECK}: the Role listing under {parent} failed ({e}); custom roles are read one by one")
+            if role in listed_roles:
+                custom_roles[role] = set(listed_roles[role])
+                return custom_roles[role]
             try:
                 if iam is None:
                     iam = gcp.api_build("iam", "v1", credentials=credentials)
@@ -308,6 +380,10 @@ def check_service_account_impersonation(scope, scope_id, job_id, *, sink):
                 owner = role.split("/roles/", 1)[0]
                 skipped.add(owner.split("/", 1)[1] if owner.startswith("projects/") else owner, e, detail=f"custom role {role}")
         return custom_roles[role]
+
+    def prefetch_target_roles(emails):
+        """v20.3: the roles of the targets the rows will ask for, twenty principals a search instead of one search each."""
+        target_roles.update(batched_target_roles(asset_client, parent, [e for e in emails if e not in target_roles], skipped))
 
     def roles_of_target(email):
         if email not in target_roles:
@@ -324,7 +400,7 @@ def check_service_account_impersonation(scope, scope_id, job_id, *, sink):
                 skipped.add(email.split("@", 1)[-1].split(".", 1)[0], e, detail=f"roles of {email}")
         return target_roles[email]
 
-    rows = impersonation_rows(results, inventory, permissions_of_custom_role, roles_of_target, organization_scan=(scope == "organization"))
+    rows = impersonation_rows(results, inventory, permissions_of_custom_role, roles_of_target, organization_scan=(scope == "organization"), prefetch=prefetch_target_roles)
     statuses = {row.pop("_status") for row in rows}
     if "Action Required" in statuses:
         result = {"Check": IMPERSONATION_CHECK, "Finding": rows, "Status": "Action Required"}

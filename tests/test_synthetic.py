@@ -253,7 +253,7 @@ def test_scan_completes_against_the_synthetic_organization(gcp, scope):
     # v19: one more (Exposed Privileged VMs' instances, firewall rules and policies); SCC's findings and services come through REST.
     # v19.3: four more (Organization Policy Exceptions' policies and hierarchy; Bucket Logging's buckets and projects — its IAM policies are the iamPolicy listing).
     # v20.1: five fewer (Serverless Exposure, Synthetic and SLO Coverage, VM Service Accounts, Serverless Cost Hygiene and the GKE security posture list per project — ADR-063).
-    assert by_method.get('asset.listAssets(org)', 0) == (27 if scope == 'organization' else 0)  # v18.5: the identity checks search instead; v20.2: + the post-quantum read; v20.3: − the edge-security listing (per project), + the _Default sinks listing of Duplicate Log Routing
+    assert by_method.get('asset.listAssets(org)', 0) == (28 if scope == 'organization' else 0)  # v18.5: the identity checks search instead; v20.2: + the post-quantum read; v20.3: − the edge-security listing (per project), + the _Default sinks listing of Duplicate Log Routing, + the Role listing of Service Account Impersonation (folder: no custom role met)
     assert by_method.get('asset.listAssets(folder)', 0) == (27 if scope == 'folder' else 0)
     assert by_method.get('asset.listAssets(iamPolicy)', 0) == (1 if scope == 'organization' else 2)  # v19.3: a folder or project scan reads the containers above it too
     assert by_method.get('accesscontextmanager.servicePerimeters.list', 0) == 1

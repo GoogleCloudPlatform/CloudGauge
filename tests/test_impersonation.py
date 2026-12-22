@@ -22,13 +22,16 @@ from app.checks.impersonation import (
     IMPERSONATION_CHECK,
     SEARCH_QUERY,
     Inventory,
+    batched_target_roles,
     check_service_account_impersonation,
+    custom_role_permissions,
     impersonation_rows,
     member_kind,
     path_of_role,
     severity,
+    targets_to_look_up,
 )
-from app.checks.not_checked import NOT_CHECKED
+from app.checks.not_checked import NOT_CHECKED, NotChecked
 from app.checks.perimeters import REPLAY_SERVICES, VPC_SC_CHECK, check_vpc_sc_coverage, coverage_rows, perimeter_facts
 from fakes import _execute
 
@@ -198,16 +201,29 @@ def test_the_impersonation_check_searches_the_scope_reads_custom_roles_and_count
     gcp.assets.add_iam_policy(SA_ASSET, '//iam.googleapis.com/projects/p1/serviceAccounts/a@p1.iam.gserviceaccount.com',
                               [(TOKEN, ['user:ops@example.com'])], project_number='111')
     gcp.discovery.apis['iam'] = FakeIam(permissions={'projects/p1/roles/minter': {'iam.serviceAccounts.getAccessToken'}})
+    # v20.3: the custom role's permissions come from one Role listing, the targets' roles from one batched search; roles.get is the fallback only.
+    gcp.assets.add_asset('iam.googleapis.com/Role', '//iam.googleapis.com/projects/p1/roles/minter', {'name': 'projects/p1/roles/minter', 'includedPermissions': ['iam.serviceAccounts.getAccessToken']}, project_number='111')
+    gcp.assets.add_iam_policy(SA_ASSET, '//iam.googleapis.com/projects/p1/serviceAccounts/b@p1.iam.gserviceaccount.com',
+                              [(TOKEN, ['serviceAccount:a@p1.iam.gserviceaccount.com'])], project_number='111')  # a chain: the target's roles are looked up
     sink = Sink()
     check_service_account_impersonation('organization', '987654321', JOB, sink=sink)
     record = sink.by_check()[IMPERSONATION_CHECK]
     assert record['Status'] == 'Action Required'
-    assert gcp.assets.iam_queries[0] == SEARCH_QUERY and gcp.assets.requests[0]['asset_types'] == [SA_ASSET]
+    assert gcp.assets.iam_queries == [SEARCH_QUERY, 'policy:("b@p1.iam.gserviceaccount.com")'] and gcp.assets.requests[0]['asset_types'] == [SA_ASSET]
+    assert [r['asset_types'] for r in gcp.assets.list_requests] == [['iam.googleapis.com/Role']]
     assert [(r['Level'], r['Principal'], r['Path'], r['Reach']) for r in record['Finding']] == [
         ('project', 'serviceAccount:ci@ci-project.iam.gserviceaccount.com', 'token creator', 'every service account under projects/p1 (2 in scope)'),
+        ('service account', 'serviceAccount:a@p1.iam.gserviceaccount.com', 'token creator', '1 of 2 service accounts in projects/p1'),
         ('service account', 'user:ops@example.com', 'token creator', '1 of 2 service accounts in projects/p1')]
-    assert gcp.discovery.apis['iam'].names == ['projects/p1/roles/minter']
+    assert gcp.discovery.apis['iam'].names == []  # the listing carried the role: no roles.get
     assert sink.not_checked() == []
+    # The role outside the listing (an organization's role met in a folder scan, a listing that lags): roles.get, as before.
+    gcp.assets.assets = [a for a in gcp.assets.assets if a.asset_type != 'iam.googleapis.com/Role']
+    gcp.assets.list_requests.clear()
+    sink = Sink()
+    check_service_account_impersonation('organization', '987654321', JOB, sink=sink)
+    assert [r['Path'] for r in sink.by_check()[IMPERSONATION_CHECK]['Finding']] == ['token creator', 'token creator', 'token creator']
+    assert gcp.discovery.apis['iam'].names == ['projects/p1/roles/minter'] and [r['asset_types'] for r in gcp.assets.list_requests] == [['iam.googleapis.com/Role']]
 
 
 def test_policies_of_projects_pending_deletion_are_not_findings(gcp):
@@ -245,6 +261,67 @@ def test_the_impersonation_check_all_clear_unreadable_roles_and_a_failed_search(
     sink = Sink()
     check_service_account_impersonation('project', 'p1', JOB, sink=sink)
     assert sink.by_check()[IMPERSONATION_CHECK]['Status'] == 'Error'
+
+
+# --- v20.3: the batched reads ---
+
+class Searches:
+    """An asset client whose IAM search answers from ``policies`` (``(asset_type, bindings)``) and whose listing answers ``roles``; records queries."""
+    def __init__(self, policies=(), roles=(), fail_batches=False):
+        self.policies, self.roles, self.fail_batches, self.queries, self.listed = list(policies), list(roles), fail_batches, [], []
+
+    def search_all_iam_policies(self, request):
+        self.queries.append(request['query'])
+        if self.fail_batches:
+            raise RuntimeError('429 search quota')
+        return [SimpleNamespace(asset_type=asset_type, policy=SimpleNamespace(bindings=[SimpleNamespace(role=role, members=list(members)) for role, members in bindings]))
+                for asset_type, bindings in self.policies]
+
+    def list_assets(self, request):
+        self.listed.append(request)
+        return [SimpleNamespace(name=f'//iam.googleapis.com/{name}', resource=SimpleNamespace(data={'name': name, 'includedPermissions': list(permissions)})) for name, permissions in self.roles]
+
+
+def test_targets_to_look_up_follows_the_rows_loop_and_its_cap():
+    def item(level, member, targets, resource='p1'):
+        return ((level, resource, member, 'token creator', TOKEN), {'targets': list(targets), 'foreign': False, 'result': None, 'project_number': '111'})
+    items = [item('project', 'user:a@example.com', []), item('service account', 'user:a@example.com', ['x@p1.iam.gserviceaccount.com']),  # a person: no lookup
+             item('service account', 'serviceAccount:ci@p1.iam.gserviceaccount.com', ['b@p1.iam.gserviceaccount.com', 'a@p1.iam.gserviceaccount.com', 'a@p1.iam.gserviceaccount.com']),
+             item('service account', 'allUsers', ['c@p1.iam.gserviceaccount.com'])]
+    assert targets_to_look_up(items) == ['a@p1.iam.gserviceaccount.com', 'b@p1.iam.gserviceaccount.com', 'c@p1.iam.gserviceaccount.com']
+    many = [item('service account', 'serviceAccount:ci@p1.iam.gserviceaccount.com', [f'sa{i}@p1.iam.gserviceaccount.com' for i in range(250)])]
+    assert len(targets_to_look_up(many)) == 200  # MAX_TARGET_LOOKUPS, as the loop stops
+
+
+def test_batched_target_roles_asks_twenty_principals_a_search_and_keeps_the_fallback_on_failure():
+    emails = [f'sa{i:02d}@p1.iam.gserviceaccount.com' for i in range(23)]
+    client = Searches(policies=[(PROJECT_ASSET, [('roles/owner', ['serviceAccount:sa01@p1.iam.gserviceaccount.com']), ('roles/viewer', ['user:x@example.com', 'serviceAccount:sa22@p1.iam.gserviceaccount.com'])]),
+                                ('storage.googleapis.com/Bucket', [('roles/storage.admin', ['serviceAccount:sa01@p1.iam.gserviceaccount.com'])])])  # not a resource level: ignored
+    skipped = NotChecked(IMPERSONATION_CHECK)
+    roles = batched_target_roles(client, 'organizations/1', emails + ['sa01@p1.iam.gserviceaccount.com'], skipped)
+    assert len(client.queries) == 2 and client.queries[0].startswith('policy:("sa00@p1.iam.gserviceaccount.com" OR "sa01@') and client.queries[0].count(' OR ') == 19 and client.queries[1].count(' OR ') == 2
+    assert roles['sa01@p1.iam.gserviceaccount.com'] == {'roles/owner'} and roles['sa22@p1.iam.gserviceaccount.com'] == {'roles/viewer'} and roles['sa05@p1.iam.gserviceaccount.com'] == set()
+    assert len(roles) == 23 and skipped.rows == []
+    failing = Searches(fail_batches=True)
+    skipped = NotChecked(IMPERSONATION_CHECK)
+    assert batched_target_roles(failing, 'organizations/1', emails[:3], skipped) == {}  # nothing cached: the per-target fallback runs
+    assert [(r['Project'], r['Reason']) for r in skipped.rows] == [('organizations/1', '429 search quota')]
+
+
+def test_custom_role_permissions_come_from_one_role_listing():
+    client = Searches(roles=[('projects/p1/roles/minter', ['iam.serviceAccounts.getAccessToken']), ('organizations/1/roles/auditor', ['logging.logEntries.list'])])
+    assert custom_role_permissions(client, 'organizations/1') == {'projects/p1/roles/minter': {'iam.serviceAccounts.getAccessToken'}, 'organizations/1/roles/auditor': {'logging.logEntries.list'}}
+    assert client.listed == [{'parent': 'organizations/1', 'asset_types': ['iam.googleapis.com/Role'], 'content_type': 1}]
+
+
+def test_impersonation_rows_prefetches_the_targets_once():
+    results = [SimpleNamespace(asset_type=SA_ASSET, resource='//iam.googleapis.com/projects/p1/serviceAccounts/a@p1.iam.gserviceaccount.com', project='projects/111',
+                               policy=SimpleNamespace(bindings=[SimpleNamespace(role=TOKEN, members=['serviceAccount:ci@p1.iam.gserviceaccount.com'])]))]
+    inv = Inventory([SimpleNamespace(name='//iam.googleapis.com/projects/p1/serviceAccounts/a@p1.iam.gserviceaccount.com', project='projects/111'),
+                     SimpleNamespace(name='//iam.googleapis.com/projects/p1/serviceAccounts/ci@p1.iam.gserviceaccount.com', project='projects/111')])
+    asked, fetched = [], []
+    rows = impersonation_rows(results, inv, {}.get, lambda email: asked.append(email) or {'roles/owner'}, organization_scan=True, prefetch=lambda emails: fetched.append(list(emails)))
+    assert fetched == [['a@p1.iam.gserviceaccount.com']] and asked == ['a@p1.iam.gserviceaccount.com'] and rows[0]['Target Roles'] == 'roles/owner'
 
 
 # --- perimeters ---
