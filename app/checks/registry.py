@@ -235,10 +235,10 @@ def build_check_plan(scope, scope_id, job_id, all_projects, active_zones, active
         # v18.6: serverless and edge exposure — Serverless Exposure + Serverless Service Accounts from the inventory of each project (one listing of the
         # scope's services, jobs, functions, serverless NEGs and backend services until v20.1) + one IAM search per project + the Cloud Run and Functions
         # APIs per project, Cloud Armor Policy
-        # Content + SSL Certificate Health from one listing of policies, certificates, backend services and proxies (+ the Compute API per project),
-        # Container Scanning Enabled from two searches (repositories; the Artifact Analysis service)
+        # Content + SSL Certificate Health from the inventory of each project (one listing of the scope's policies, certificates, backend services and
+        # proxies until v20.3) + the Compute API per project, Container Scanning Enabled from two searches (repositories; the Artifact Analysis service)
         CheckSpec("Security & Identity", EXPOSURE_CHECK, check_serverless_posture, (scope, scope_id, job_id, all_projects)),  # v20.1: per project (ADR-063)
-        CheckSpec("Security & Identity", ARMOR_CHECK, check_edge_security, (scope, scope_id, job_id)),
+        CheckSpec("Security & Identity", ARMOR_CHECK, check_edge_security, (scope, scope_id, job_id, all_projects)),  # v20.3: per project (ADR-063)
         CheckSpec("Security & Identity", SCANNING_CHECK, check_container_scanning, (scope, scope_id, job_id)),
         # v18.7: folders, keys and privileged grants — Folder Primitive Roles from the folders under the scope (fresh policies), Privileged Grants
         # (split: the organization's grants, redundancy, deny policies and the organization's and folders' PAM entitlements in the scope shard; the
@@ -319,7 +319,7 @@ SCOPE_LEVEL_CHECKS = frozenset({
     HYBRID_CHECK, EDGE_CHECK, DNS_CHECK, FLOW_LOGS_CHECK, PEERING_NAT_CHECK,  # v18.3: one listing each
     BIGQUERY_CHECK, SQL_FLAGS_CHECK, ALLOYDB_CHECK, KMS_CHECK, API_KEYS_CHECK,  # v18.4: one listing each
     SA_PRIVILEGES_CHECK,  # v18.5: one listing (two records: External Principals); VM Service Accounts went to the project shards in v20.1
-    ARMOR_CHECK, SCANNING_CHECK,  # v18.6: one listing each (two records for the first: SSL Certificate Health); Serverless Exposure went to the project shards in v20.1
+    SCANNING_CHECK,  # v18.6: two searches; Serverless Exposure went to the project shards in v20.1, Cloud Armor Policy Content (with SSL Certificate Health) in v20.3
     FOLDER_ROLES_CHECK, SECRET_SCOPE_CHECK,  # v18.7: the folders under the scope; one IAM search + one resource search (two records: Secret Manager Posture)
     SPEND_BRIEFING,  # v18.8: two BigQuery queries under the scope's ancestry (two records: Spend Anomalies); Serverless Cost Hygiene went to the project shards in v20.1
     AUDIT_PIPELINE_CHECK, DUPLICATE_ROUTING_CHECK,  # v18.9: the scope's sinks; the aggregated sinks under it (Synthetic and SLO Coverage went to the project shards in v20.1)

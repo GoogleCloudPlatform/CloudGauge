@@ -247,37 +247,51 @@ def test_check_edge_security_end_to_end(gcp, monkeypatch):
     monkeypatch.setattr(es.gcp, 'asset_client', lambda credentials=None: inventory)
     monkeypatch.setattr(es.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    es.check_edge_security('organization', '987654321', JOB, sink=sink, now=NOW)
+    es.check_edge_security('organization', '987654321', JOB, [{'projectId': PROJECT}], sink=sink, now=NOW)
     records = sink.by_check()
     assert {name: record['Status'] for name, record in records.items()} == {'Cloud Armor Policy Content': IR, 'SSL Certificate Health': IR}
     assert [(r['Policy'], r['Issue']) for r in records['Cloud Armor Policy Content']['Finding']] == [('legacy', 'Legacy WAF ruleset.')]
     assert [(r['Certificate'], r['Issue']) for r in records['SSL Certificate Health']['Finding']] == [('soon', 'Certificate expiring.')]
-    assert inventory.requests[0]['asset_types'] == es.EDGE_SECURITY_TYPES and compute.listed == [('securityPolicies', PROJECT), ('sslCertificates', PROJECT)] and sink.not_checked() == []
+    assert inventory.requests == [{'parent': f'projects/{PROJECT}', 'asset_types': es.EDGE_SECURITY_TYPES, 'content_type': 1}]  # v20.3: one listing per project
+    assert compute.listed == [('securityPolicies', PROJECT), ('sslCertificates', PROJECT)] and sink.not_checked() == []
     assert all('_status' not in r for record in records.values() for r in record['Finding'])
     # The API is the copy of record: the policy was upgraded and the certificate replaced since the inventory's snapshot.
     compute = Compute(policies=[policy('legacy', [waf_rule(1000, "evaluatePreconfiguredWaf('sqli-v422-stable')")])], certificates=[certificate('soon', expires_in=300)])
     monkeypatch.setattr(es.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    es.check_edge_security('organization', '987654321', JOB, sink=sink, now=NOW)
+    es.check_edge_security('organization', '987654321', JOB, [{'projectId': PROJECT}], sink=sink, now=NOW)
     assert {name: record['Finding'] for name, record in sink.by_check().items()} == {'Cloud Armor Policy Content': [{'Status': es.ARMOR_ALL_CLEAR}], 'SSL Certificate Health': [{'Status': es.CERTIFICATE_ALL_CLEAR}]}
     # The API reads failing: the inventory's copy serves, and Projects not checked says so.
     monkeypatch.setattr(es.gcp, 'api_build', lambda *args, **kwargs: Compute(error=RuntimeError('403 compute.securityPolicies.list denied')))
     sink = Sink()
-    es.check_edge_security('project', PROJECT, JOB, sink=sink, now=NOW)
+    es.check_edge_security('project', PROJECT, JOB, [{'projectId': PROJECT}], sink=sink, now=NOW)
     assert [r['Policy'] for r in sink.by_check()['Cloud Armor Policy Content']['Finding']] == ['legacy']
     assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [
         (PROJECT, "Cloud Armor Policy Content (Cloud Armor policies: the Compute API read failed; the inventory's copy was used, which can lag changes by hours)"),
         (PROJECT, "Cloud Armor Policy Content (certificates: the Compute API read failed; the inventory's copy was used, which can lag changes by hours)")]
-    # Nothing in scope: two all-clear rows and no API read. A listing that fails: two Errors.
+    # Nothing in scope: two all-clear rows and no API read. A project whose listing fails (v20.3): a line under Projects not checked, the
+    # other projects judged; no client at all: two Errors.
     compute = Compute()
     monkeypatch.setattr(es.gcp, 'asset_client', lambda credentials=None: Inventory())
     monkeypatch.setattr(es.gcp, 'api_build', lambda *args, **kwargs: compute)
     sink = Sink()
-    es.check_edge_security('folder', '42', JOB, sink=sink)
+    es.check_edge_security('folder', '42', JOB, [{'projectId': PROJECT}, {'projectId': 'other'}], sink=sink)
     assert {record['Status'] for record in sink.by_check().values()} == {C} and compute.listed == []
-    monkeypatch.setattr(es.gcp, 'asset_client', lambda credentials=None: Inventory(error=RuntimeError('503 inventory unavailable')))
+
+    class Denying(Inventory):
+        def list_assets(self, request):
+            if request['parent'] == 'projects/denied':
+                raise RuntimeError('403 cloudasset.assets.listResource denied')
+            return super().list_assets(request)
+    monkeypatch.setattr(es.gcp, 'asset_client', lambda credentials=None: Denying(INVENTORY))
     sink = Sink()
-    es.check_edge_security('folder', '42', JOB, sink=sink)
+    es.check_edge_security('folder', '42', JOB, [{'projectId': 'denied'}, {'projectId': PROJECT}], sink=sink, now=NOW)
+    assert [r['Policy'] for r in sink.by_check()['Cloud Armor Policy Content']['Finding']] == ['legacy']
+    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [
+        ('denied', "Cloud Armor Policy Content (the inventory listing failed; the project's Cloud Armor policies and certificates were not judged)")]
+    monkeypatch.setattr(es.gcp, 'asset_client', lambda credentials=None: (_ for _ in ()).throw(RuntimeError('503 no client')))
+    sink = Sink()
+    es.check_edge_security('folder', '42', JOB, [{'projectId': PROJECT}], sink=sink)
     assert {name: record['Status'] for name, record in sink.by_check().items()} == {'Cloud Armor Policy Content': 'Error', 'SSL Certificate Health': 'Error'}
 
 
@@ -308,5 +322,5 @@ def test_load_balancer_edge_flags_iap_behind_an_http_only_load_balancer():
 
 def test_the_two_names_are_catalogued_scope_level_and_new():
     assert CATEGORY_MAP[es.ARMOR_CHECK] == 'Security & Identity' and CATEGORY_MAP[es.CERTIFICATE_CHECK] == 'Reliability & Resilience'
-    assert es.ARMOR_CHECK in registry.SCOPE_LEVEL_CHECKS and not any(name in RESHAPED_CHECKS for name in es.EDGE_SECURITY_CHECKS)
+    assert es.ARMOR_CHECK not in registry.SCOPE_LEVEL_CHECKS and not any(name in RESHAPED_CHECKS for name in es.EDGE_SECURITY_CHECKS)  # v20.3: a project-level check (ADR-063)
     assert 'Load Balancer Edge' not in RESHAPED_CHECKS  # the IAP row is a new kind of row; the existing rows keep their identity

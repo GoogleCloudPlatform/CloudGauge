@@ -3,9 +3,10 @@ Serverless and edge exposure, the edge half (v18.6).
 
 *Load Balancer Edge* (v18.3) stops at "a Cloud Armor policy is attached": this
 is the first look inside the edge the tool already lists. One Cloud Asset
-Inventory read under the scope (security policies, SSL certificates, the backend
+Inventory read per project (security policies, SSL certificates, the backend
 services and target proxies that attach them — the search index first, the
-listing as the fallback), with **fresh reads** from the Compute API
+listing as the fallback; one read of the whole scope until v20.3, ADR-063), with
+**fresh reads** from the Compute API
 (``securityPolicies`` and ``sslCertificates`` ``aggregatedList``) per project
 that has any, so a fix shows on the next scan; a refused read leaves the
 inventory's copy and a line under *Projects not checked*.
@@ -294,20 +295,42 @@ def refresh_from_api(grouped, compute, skipped):
 
 # --- the check ------------------------------------------------------------------------------------------------------------------
 
-def check_edge_security(scope, scope_id, job_id, *, sink, now=None):
-    """Writes *Cloud Armor Policy Content* and *SSL Certificate Health*: the scope's policies, certificates, backend services and proxies from the
-    inventory, then each project's policies and certificates from the Compute API."""
-    print(f"🧱 [{job_id}] Checking {ARMOR_CHECK} and {CERTIFICATE_CHECK} under {scope} {scope_id}...")
-    parent = f"{scope}s/{scope_id}"
+def project_inventory(asset_client, project_ids, skipped):
+    """The edge-security inventory of ``project_ids`` — security policies, certificates, backend services and target proxies — one listing
+    per project (v20.3; the whole scope's one listing before), grouped by kind as :func:`by_kind` groups them. A project whose listing
+    fails is a line under *Projects not checked* and left out."""
+    grouped = {}
+    for project_id in project_ids:
+        try:
+            listed = by_kind(list_assets(asset_client, f"projects/{project_id}", EDGE_SECURITY_TYPES))
+        except Exception as e:
+            skipped.add(project_id, e, detail="the inventory listing failed; the project's Cloud Armor policies and certificates were not judged")
+            continue
+        for kind, facts in listed.items():
+            grouped.setdefault(kind, []).extend(facts)
+    return grouped
+
+
+def check_edge_security(scope, scope_id, job_id, projects, *, sink, now=None):
+    """Writes *Cloud Armor Policy Content* and *SSL Certificate Health* for ``projects``: each project's policies, certificates, backend services
+    and proxies from its inventory, then its policies and certificates from the Compute API.
+
+    A project-level check since v20.3 (ADR-063): it used to list the whole scope's inventory once and then read the Compute API project by
+    project — 815 calls at 1,000 synthetic projects, one of the four reads that kept the scope shard growing with the organization after
+    v20.1. A policy and the backend service that attaches it, a certificate and the proxy that serves it, live in the same project, so
+    the rows are the same project by project; a sharded scan now spreads them over the project shards."""
+    project_ids = [p["projectId"] for p in projects]
+    print(f"🧱 [{job_id}] Checking {ARMOR_CHECK} and {CERTIFICATE_CHECK} in {len(project_ids)} projects under {scope} {scope_id}...")
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
-        grouped = by_kind(list_assets(gcp.asset_client(credentials), parent, EDGE_SECURITY_TYPES))
+        asset_client = gcp.asset_client(credentials)
     except Exception as e:
-        logging.error(f"[{job_id}] {ARMOR_CHECK}: could not list under {parent}: {e}")
+        logging.error(f"[{job_id}] {ARMOR_CHECK}: no Asset Inventory client for {scope}s/{scope_id}: {e}")
         for check in EDGE_SECURITY_CHECKS:
             sink.write_finding(job_id, check.replace(" ", "_"), {"Check": check, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
     skipped = NotChecked(ARMOR_CHECK)
+    grouped = project_inventory(asset_client, project_ids, skipped)
     if grouped.get("securityPolicies") or grouped.get("sslCertificates"):
         grouped = refresh_from_api(grouped, gcp.api_build("compute", "v1", credentials=credentials), skipped)
     write_rows(sink, job_id, ARMOR_CHECK, armor_rows(grouped), ARMOR_ALL_CLEAR)
