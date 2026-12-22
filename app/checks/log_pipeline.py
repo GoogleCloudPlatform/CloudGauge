@@ -513,8 +513,29 @@ def required_stream_rows(sinks_by_parent):
     return rows
 
 
+def default_sinks_from_inventory(asset_client, parent, projects):
+    """``{project id: the _Default sink}`` for the ``projects`` (``[{id, number, …}]`` as :func:`search_projects` returns them) from **one**
+    listing of the ``logging.googleapis.com/LogSink`` assets under ``parent`` (v20.3; one ``sinks.list`` per project before — 1,007 calls at
+    1,000 synthetic projects, a per-project loop in the scope shard). The inventory names a sink's project by **number** and lists the folders'
+    and the organization's ``_Default`` sinks too; its copy carries what :func:`default_sink_enabled` reads (``disabled``, ``exclusions``). A
+    project whose sink the listing does not carry is taken as storing, as a failed read was before."""
+    by_number = {str(p.get("number") or ""): p["id"] for p in projects}
+    by_id = {p["id"] for p in projects}
+    found = {}
+    for asset in list_assets(asset_client, parent, ["logging.googleapis.com/LogSink"]):
+        name = str(getattr(asset, "name", "") or "")
+        if not name.endswith("/sinks/_Default") or "/projects/" not in name:
+            continue
+        owner = name.split("/projects/", 1)[1].split("/", 1)[0]
+        project_id = by_number.get(owner) or (owner if owner in by_id else None)
+        if project_id:
+            found[project_id] = dict(getattr(getattr(asset, "resource", None), "data", None) or {})
+    return found
+
+
 def check_duplicate_routing(scope, scope_id, job_id, *, sink):
-    """Writes *Duplicate Log Routing*: the aggregated bucket sinks of the organization and the folders in scope against the projects' ``_Default`` sinks."""
+    """Writes *Duplicate Log Routing*: the aggregated bucket sinks of the organization and the folders in scope (fresh, from the Logging API)
+    against the projects' ``_Default`` sinks (one inventory listing under the scope since v20.3)."""
     print(f"🪣 [{job_id}] Checking {DUPLICATE_ROUTING_CHECK} under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     skipped = NotChecked(DUPLICATE_ROUTING_CHECK)
@@ -538,12 +559,11 @@ def check_duplicate_routing(scope, scope_id, job_id, *, sink):
             skipped.add(p, e, detail="the sinks could not be listed")
     aggregated = aggregated_bucket_sinks(sinks_by_parent)
     default_sinks = {}
-    if aggregated:
-        for project in projects:
-            try:
-                default_sinks[project["id"]] = next((s for s in list_sinks(logging_api, f"projects/{project['id']}") if short_name(s) == "_Default"), {})
-            except Exception as e:
-                skipped.add(project["id"], e, detail="the project's _Default sink could not be read; counted as storing")
+    if aggregated and projects:
+        try:
+            default_sinks = default_sinks_from_inventory(asset_client, parent, projects)
+        except Exception as e:
+            skipped.add(parent, e, detail="the projects' _Default sinks could not be listed from the inventory; every project is counted as storing")
     rows = duplicate_rows(aggregated, projects, default_sinks) + required_stream_rows(sinks_by_parent)
     write_rows(sink, job_id, DUPLICATE_ROUTING_CHECK, rows, DUPLICATE_ALL_CLEAR)
     skipped.write(sink, job_id)
