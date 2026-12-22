@@ -1937,6 +1937,8 @@ class SyntheticGcp:
                 add("logging.googleapis.com/LogBucket", f"//logging.googleapis.com/projects/{pid}/locations/global/buckets/_Default", "global", p)
                 add("orgpolicy.googleapis.com/Policy", f"//orgpolicy.googleapis.com/projects/{pid}/policies/compute.vmExternalIpAccess", "global", p)
                 add("appengine.googleapis.com/Version", f"//appengine.googleapis.com/apps/{pid}/services/default/versions/v1", region, p)  # an "Other" type
+        if not with_content and (not asset_types or "serviceusage.googleapis.com/Service" in asset_types):  # v20.3: the enabled services are in the all-types search, as the real index returns them
+            results += self._enabled_service_results(profiles, "")
         return results
 
     @staticmethod

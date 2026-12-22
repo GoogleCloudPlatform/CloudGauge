@@ -14,13 +14,20 @@
 """Platform Footprint (v19.1): what runs where, on one page — a briefing, never scored.
 
 One all-types search of the inventory under the scope (``searchAllResources`` with no asset type: names, types,
-locations, projects — 1,908 assets in 2 s on the reference organization), one content search for the resources
-whose version matters (GKE clusters, Cloud SQL instances, Cloud Run services, VMs), and the enabled-service assets
-(the APIs on in each project). The lines, in the Spend Briefing's shape (``Line, Value, Detail, Fix``): the projects,
-the regions, the enabled APIs, then one line per product family (``FAMILIES``, its own type first and counted in the
-Value), one for the Kubernetes objects GKE indexes (``*.k8s.io`` types, by rule) and *Other* for the rest — every Fix the
-``gcloud asset search-all-resources`` that lists the line. Informational: nothing here is a verdict. The index
-counts what it indexes; a folder or project scan reads its own subtree.
+locations, projects, states — 1,908 assets in 2 s on the reference organization when it shipped, 2,712 in 2.8 s a year
+on), and one content search for the resources whose version matters (GKE clusters, Cloud SQL instances, Cloud Run
+services, VMs). The enabled-service assets (the APIs on in each project) are in the all-types search already (v20.3;
+a third search read them again until then). The lines, in the Spend Briefing's shape (``Line, Value, Detail, Fix``):
+the projects, the regions, the enabled APIs, then one line per product family (``FAMILIES``, its own type first and
+counted in the Value), one for the Kubernetes objects GKE indexes (``*.k8s.io`` types, by rule) and *Other* for the
+rest — every Fix the ``gcloud asset search-all-resources`` that lists the line. Informational: nothing here is a
+verdict. The index counts what it indexes; a folder or project scan reads its own subtree.
+
+The search is **bounded** (v20.3, ADR-065): at most ``PAGE_BUDGET`` pages of 500 — 200,000 assets, about three minutes
+at the half-second a page measured — because there is no count API and an organization that indexes millions of
+assets (Kubernetes objects, revisions, images) would otherwise take the scope shard's whole budget for one briefing.
+Past the budget the projects are still counted in full (one cheap search of the Project assets) and a first line,
+*Counted*, says how much of the rest the lines below cover.
 """
 import logging
 from collections import Counter
@@ -75,6 +82,26 @@ LABEL_OF = {asset_type: label for types in FAMILIES.values() for asset_type, lab
 LEAD_OF = {family: next(iter(types)) for family, types in FAMILIES.items()}  # the type a family is counted by in its Value (first in its map)
 KUBERNETES = "Kubernetes objects"  # the in-cluster inventory GKE indexes: k8s.io, apps.k8s.io, rbac.authorization.k8s.io, … — a family by rule, not by map
 TOP = 5
+PAGE_SIZE = 500  # the search's largest page
+PAGE_BUDGET = 400  # v20.3 (ADR-065): pages of the all-types search a briefing reads — 200,000 assets; past it the lines say so
+
+
+def search_pages(asset_client, request, page_budget=None):
+    """``(results, truncated)``: the search's results up to ``page_budget`` pages (``PAGE_BUDGET`` by default), and whether the index had more.
+    A client that answers a plain list (the fakes, the synthetic provider) is paged by count."""
+    page_budget = PAGE_BUDGET if page_budget is None else page_budget
+    pager = asset_client.search_all_resources(request=request)
+    pages = getattr(pager, "pages", None)
+    if pages is None:
+        items = list(pager)
+        return items[:page_budget * PAGE_SIZE], len(items) > page_budget * PAGE_SIZE
+    results, read = [], 0
+    for page in pages:
+        read += 1
+        results.extend(list(getattr(page, "results", None) or []))
+        if read >= page_budget:
+            return results, bool(getattr(page, "next_page_token", ""))
+    return results, False
 
 
 def family_of(asset_type):
@@ -175,12 +202,23 @@ def versions_of(contents):
     return found
 
 
-def footprint_rows(parent, facts, contents=(), services=()):
-    """The briefing's lines from the all-types search (``facts``), the content search (``contents``) and the enabled-service assets."""
+def footprint_rows(parent, facts, contents=(), services=None, *, truncated=False, project_facts=None):
+    """The briefing's lines from the all-types search (``facts``), the content search (``contents``) and the enabled-service assets —
+    ``services`` as search results, or (``None``, v20.3) the ``serviceusage`` assets among the facts. ``truncated`` (v20.3): the search stopped
+    at its page budget — a first *Counted* line says so, and ``project_facts`` (the Project assets from their own search) count the projects in full."""
+    if services is None:
+        services = [fact for fact in facts if fact["type"] == SERVICE_TYPE]
     names = project_names(facts)
     projects = sorted({fact["project"] for fact in facts if fact["type"] == PROJECT_TYPE} | {fact["project"] for fact in facts if fact["project"]})
+    if project_facts is not None:
+        names.update(project_names(project_facts))
+        projects = sorted(set(projects) | {fact["project"] for fact in project_facts if fact["project"]})
     versions = versions_of(contents)
     rows = []
+    if truncated:
+        rows.append({"Line": "Counted", "Value": f"the first {len(facts):,} indexed assets",
+                     "Detail": f"The index holds more than the briefing reads ({PAGE_BUDGET} pages of {PAGE_SIZE}): the lines below count what was read, in the index's order; "
+                               "the projects are counted in full. Narrow the scope to a folder for a complete page.", "Fix": search_line(parent)})
     # Projects
     listed = sorted(named(p, names) for p in projects)
     rows.append({"Line": "Projects", "Value": f"{len(projects)} project{'s' if len(projects) != 1 else ''}",
@@ -196,7 +234,7 @@ def footprint_rows(parent, facts, contents=(), services=()):
     detail = "; ".join(f"{location} — {count:,} ({leading[location]})" for location, count in by_location.most_common(8)) + (f"; +{len(by_location) - 8} more locations" if len(by_location) > 8 else "")
     rows.append({"Line": "Regions", "Value": f"{len(by_location)} location{'s' if len(by_location) != 1 else ''}", "Detail": (detail + ".") if detail else "Nothing indexed.", "Fix": search_line(parent)})
     # Enabled APIs
-    service_facts = [(str(getattr(s, "project", "") or ""), tail(getattr(s, "name", ""))) for s in services]
+    service_facts = [(str(s["project"] if isinstance(s, dict) else getattr(s, "project", "") or ""), tail(s["name"] if isinstance(s, dict) else getattr(s, "name", ""))) for s in services]
     if service_facts:
         per_project = Counter(project for project, _ in service_facts)
         per_service = Counter(service for _, service in service_facts)
@@ -251,19 +289,22 @@ def check_platform_footprint(scope, scope_id, job_id, *, sink):
     try:
         credentials, _ = gcp.auth_default(scopes=SCOPES)
         asset_client = gcp.asset_client(credentials)
-        facts = asset_facts(asset_client.search_all_resources(request={"scope": parent, "read_mask": "name,assetType,location,project,state", "page_size": 500}))
+        results, truncated = search_pages(asset_client, {"scope": parent, "read_mask": "name,assetType,location,project,state", "page_size": PAGE_SIZE})
+        facts = asset_facts(results)
     except Exception as e:
         logging.error(f"[{job_id}] {FOOTPRINT_CHECK}: the inventory search under {parent} failed: {e}")
         sink.write_finding(job_id, FOOTPRINT_CHECK.replace(" ", "_"), {"Check": FOOTPRINT_CHECK, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    contents, services = [], []
+    contents, project_facts = [], None
     try:
-        contents = list(asset_client.search_all_resources(request={"scope": parent, "asset_types": VERSIONED_TYPES, "read_mask": "name,assetType,location,project,versionedResources", "page_size": 500}))
+        contents = list(asset_client.search_all_resources(request={"scope": parent, "asset_types": VERSIONED_TYPES, "read_mask": "name,assetType,location,project,versionedResources", "page_size": PAGE_SIZE}))
     except Exception as e:  # noqa: BLE001 — the versions are a bonus
         logging.info(f"[{job_id}] {FOOTPRINT_CHECK}: the content search failed: {e}")
-    try:
-        services = list(asset_client.search_all_resources(request={"scope": parent, "asset_types": [SERVICE_TYPE], "read_mask": "name,project,state", "page_size": 500}))
-    except Exception as e:  # noqa: BLE001
-        logging.info(f"[{job_id}] {FOOTPRINT_CHECK}: the enabled-service search failed: {e}")
-    rows = footprint_rows(parent, facts, contents, services)
+    if truncated:  # v20.3: past the page budget the projects are still counted in full — one result a project
+        logging.info(f"[{job_id}] {FOOTPRINT_CHECK}: the all-types search under {parent} stopped at {PAGE_BUDGET} pages ({len(facts):,} assets); the projects are counted from their own search")
+        try:
+            project_facts = asset_facts(asset_client.search_all_resources(request={"scope": parent, "asset_types": [PROJECT_TYPE], "read_mask": "name,assetType,project", "page_size": PAGE_SIZE}))
+        except Exception as e:  # noqa: BLE001
+            logging.info(f"[{job_id}] {FOOTPRINT_CHECK}: the project search failed: {e}")
+    rows = footprint_rows(parent, facts, contents, truncated=truncated, project_facts=project_facts)
     sink.write_finding(job_id, FOOTPRINT_CHECK.replace(" ", "_"), {"Check": FOOTPRINT_CHECK, "Finding": rows, "Status": INFORMATIONAL})

@@ -164,8 +164,8 @@ def test_check_platform_footprint_end_to_end(gcp, monkeypatch):
     record = s.by_check()[FOOTPRINT_CHECK]
     assert record['Status'] == 'Informational' and [r['Line'] for r in record['Finding']][:3] == ['Projects', 'Regions', 'Enabled APIs'] and len(s.records) == 1
     assert [(r['scope'], r.get('asset_types'), r['read_mask']) for r in gcp.assets.requests] == [
-        (PARENT, None, 'name,assetType,location,project,state'), (PARENT, VERSIONED_TYPES, 'name,assetType,location,project,versionedResources'), (PARENT, [SERVICE_TYPE], 'name,project,state')]
-    assert lines(record['Finding'])['Enabled APIs']['Value'] == '4 distinct services'
+        (PARENT, None, 'name,assetType,location,project,state'), (PARENT, VERSIONED_TYPES, 'name,assetType,location,project,versionedResources')]  # v20.3: the services ride in the all-types search
+    assert lines(record['Finding'])['Enabled APIs']['Value'] == '4 distinct services' and 'Counted' not in lines(record['Finding'])
     # The inventory search failing is an Error record; a failed content or service search costs the versions or the API line, not the briefing.
     gcp.assets.error = PermissionError('cloudasset.assets.searchAllResources denied')
     s = Sink()
@@ -186,3 +186,62 @@ def test_check_platform_footprint_end_to_end(gcp, monkeypatch):
     record = s.by_check()[FOOTPRINT_CHECK]
     assert record['Status'] == 'Informational' and 'Enabled APIs' not in lines(record['Finding']) and 'Clusters:' not in lines(record['Finding'])['GKE']['Detail']
     assert lines(record['Finding'])['Projects']['Fix'].startswith('gcloud asset search-all-resources --scope=folders/1061 ')
+
+
+# --- v20.3: the bounded search (ADR-065) ---
+
+class Paged:
+    """An asset client whose all-types search answers like the real pager (``.pages`` of responses with ``results`` and ``next_page_token``)."""
+    def __init__(self, items, page_size=500, targeted=()):
+        self.items, self.page_size, self.targeted, self.requests = list(items), page_size, list(targeted), []
+
+    def search_all_resources(self, request):
+        self.requests.append(request)
+        if request.get('asset_types') == [footprint.PROJECT_TYPE]:
+            return list(self.targeted)
+        if request.get('asset_types'):
+            return []
+        client = self
+
+        class Pager:
+            @property
+            def pages(self):
+                for start in range(0, len(client.items), client.page_size):
+                    chunk = client.items[start:start + client.page_size]
+                    yield SimpleNamespace(results=chunk, next_page_token='more' if start + client.page_size < len(client.items) else '')
+
+            def __iter__(self):
+                return iter(client.items)
+        return Pager()
+
+
+def test_search_pages_stops_at_the_budget_and_says_whether_more_was_there():
+    items = [result('compute.googleapis.com/Disk', f'//compute.googleapis.com/projects/{P1}/zones/z/disks/d{i}') for i in range(1_250)]
+    results, truncated = footprint.search_pages(Paged(items), {'scope': PARENT}, page_budget=2)
+    assert len(results) == 1_000 and truncated is True
+    results, truncated = footprint.search_pages(Paged(items), {'scope': PARENT}, page_budget=3)
+    assert len(results) == 1_250 and truncated is False
+    results, truncated = footprint.search_pages(SimpleNamespace(search_all_resources=lambda request: items), {'scope': PARENT}, page_budget=2)  # a plain list: paged by count
+    assert len(results) == 1_000 and truncated is True
+    assert footprint.PAGE_BUDGET == 400 and footprint.PAGE_SIZE == 500
+
+
+def test_a_truncated_footprint_counts_the_projects_in_full_and_says_so_first(gcp, monkeypatch):
+    items = inventory() + services() + [result('compute.googleapis.com/Disk', f'//compute.googleapis.com/projects/{P1}/zones/z/disks/d{i}') for i in range(2_000)]
+    client = Paged(items, targeted=[project(P1, N1), project('web-2', '222'), project('web-3', '333')])
+    monkeypatch.setattr(footprint.gcp, 'asset_client', lambda credentials=None: client)
+    monkeypatch.setattr(footprint, 'PAGE_BUDGET', 2)
+    s = Sink()
+    check_platform_footprint('organization', ORG, JOB, sink=s)
+    rows = s.by_check()[FOOTPRINT_CHECK]['Finding']
+    by_line = lines(rows)
+    assert [r['Line'] for r in rows][:4] == ['Counted', 'Projects', 'Regions', 'Enabled APIs']
+    assert by_line['Counted']['Value'] == 'the first 1,000 indexed assets' and by_line['Counted']['Detail'].startswith('The index holds more than the briefing reads (2 pages of 500)')
+    assert int(by_line['Projects']['Value'].split()[0]) >= 3 and 'web-3' in by_line['Projects']['Detail']  # the project search completes the count (web-3 has no asset among the 1,000 read)
+    assert [r.get('asset_types') for r in client.requests] == [None, VERSIONED_TYPES, [footprint.PROJECT_TYPE]]
+    # Under the budget: no Counted line, no project search.
+    monkeypatch.setattr(footprint, 'PAGE_BUDGET', 400)
+    client.requests.clear()
+    s = Sink()
+    check_platform_footprint('organization', ORG, JOB, sink=s)
+    assert 'Counted' not in lines(s.by_check()[FOOTPRINT_CHECK]['Finding']) and [r.get('asset_types') for r in client.requests] == [None, VERSIONED_TYPES]
