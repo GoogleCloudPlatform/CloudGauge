@@ -8,8 +8,87 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.3.0`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.4.0`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.4.0 — Post-quantum readiness, phase 2
+
+The second half of the post-quantum theme, pulled forward from the roadmap. The v20.2 record *Post-Quantum
+Key Exchange* told an organization that an external edge still accepting TLS 1.2 hands a legacy client a
+classical key exchange, and asked it to "measure the TLS 1.3 share in the load balancer logs before raising
+the floor". This release **reads that share itself**, from one bounded page of the load balancer's own log per
+endpoint, and writes it into the row that asked for it; *Post-Quantum Signatures* says **where a Certificate
+Manager certificate is** — proxy, map and host. No new role (`roles/logging.viewer`, held since v19.1), API,
+variable or check name; the stability surface is unchanged. Decision record: **ADR-066**. The December
+dependency group rides along.
+
+### The TLS 1.3 share
+
+The negotiated protocol exists in one place: the request log of the load balancer (`jsonPayload.tls.protocol`,
+`TLSv1.3` / `TLSv1.2` / `TLSv1.1` / `TLSv1`), written only when the backend service logs the optional TLS fields —
+the opt-in the v20.2 *TLS fields not logged* row asks for. The load-balancing metrics carry no TLS label.
+
+For every external HTTPS endpoint below the TLS 1.3 floor (not `DEFERRED` — that row needs no measurement) at
+least one of whose backend services logs the fields, the check makes **one** `entries.list` call in the
+forwarding rule's project: the newest **1,000** requests of the last **7 days**, filtered by forwarding rule and
+`jsonPayload.tls.protocol:*`, never a second page, counted by protocol. The *TLS 1.2 still accepted at the edge*
+row then ends with what the sample says:
+
+- *"The 236 requests logged since 2026-12-28 06:31 UTC: 79% TLS 1.3, 21% TLS 1.2 — legacy clients still appear;
+  raise the floor only when they are gone."*
+- *"The 20 requests logged since 2026-12-28 06:41 UTC were all TLS 1.3 — no legacy client in the sample; the
+  floor can be raised."* (and the Fix's trailing comment says so)
+- *"No request logged with the TLS fields in the last 7 days — nothing to measure yet."*
+
+The status stays Investigation in every case: the floor is still 1.2, and the measurement says what to do about
+it. An endpoint whose backend services log nothing keeps the v20.2 sentence and the *TLS fields not logged*
+rows; SSL-proxy endpoints keep it too (their logs carry no protocol).
+
+**Bounded by construction.** At most **100 endpoints a scan**, taken in exposure order — no SSL policy or a
+TLS 1.0 floor first, then 1.1, then 1.2, then by project and name — two reads in flight with call starts a second
+apart (the Logging API allows 60 `entries.list` calls a minute to the calling project, shared with Detection's
+reads). Worst case about 100 s in the scope shard; nothing when no endpoint logs the fields, the common case.
+An endpoint beyond the cap says *not sampled this scan*; a read that fails says why; the *Hybrid key exchange
+already on* line states how many endpoints were sampled, so the cap is never silent. The caveats of a cap are
+written in ADR-066 rather than hidden: for a stateless scan the blind spot beyond the hundred most exposed
+endpoints is permanent until the estate shrinks, the number is a time budget rather than evidence, and it is a
+constant, not a knob.
+
+Why the existing row and not the third row ADR-064 mentioned: one endpoint, one row, one status — a third row
+would count the same endpoint twice in the report's roll-up with nothing new to fix.
+
+Measured on the sandbox probe (a global external Application Load Balancer, `MODERN`/TLS 1.2 policy, 150
+TLS 1.3 and 50 TLS 1.2 requests): one page read in 1.5–2.0 s, about 1 KB an entry with the partial response the
+check asks for.
+
+### Where a Certificate Manager certificate is
+
+The proxy's `certificateMap` names the map; the map's entries (`CertificateMapEntry`, one more searchable type
+in the same inventory read) name their certificates — by project number, as the inventory shows them — and a
+hostname. A *Certificate key below the transition floor* row for a Certificate Manager certificate now reads
+*on cg-pq2-https-map via map cg-pq2-cmap for cg-pq2-map.example*, *in map M for host H, which no proxy serves*,
+or *in no certificate map*. One correction fell out of the probe: a proxy that serves a certificate map
+**ignores** its `sslCertificates` (the Compute API says so), so a Compute SSL certificate listed only on such a
+proxy is no longer reported as served by it but as *listed on px, which serves certificate map M instead*.
+
+### Changed
+
+- **Post-Quantum Key Exchange**: the *TLS 1.2 still accepted at the edge* row carries the measured TLS 1.3 share
+  where the fields are logged (Detail and the Fix's comment); the *Hybrid key exchange already on* line counts the
+  sampled endpoints. Statuses unchanged. The scope shard makes up to 100 Logging reads a scan, paced.
+- **Post-Quantum Signatures**: the Certificate Manager rows say where the certificate is; a Compute certificate
+  on a proxy that serves a certificate map is reported as not served by it. Statuses unchanged.
+- **ADR-066** — the TLS 1.3 share is read from a bounded sample of the load balancer's own log and written into
+  the row that asks for it (amends ADR-064's *reads no log* and its *third row*).
+- Synthetic provider: `PostQuantum.tls_mix` and `cm_map`, drawn last; `entries.list` answers a load balancer's
+  log page; the edge proxy can serve a certificate map.
+
+### Dependencies
+
+- The group of 28 December (Dependabot #57): `google-genai` 3.9.0 → 3.12.0 (three minors on the SDK; the two
+  `generate_content` paths the report uses were exercised on the canary), `google-auth` 2.63.7,
+  `google-cloud-storage` 3.18.2, `ruff` 0.17.8. The suite ran green under the new pins before the merge, in a
+  fresh environment and inside the image (ADR-062).
 
 ## v20.3.0 — The scope shard past 7,000 projects
 
