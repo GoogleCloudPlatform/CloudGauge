@@ -1595,6 +1595,10 @@ class SyntheticGcp:
             else:
                 data = {"name": name, "selfManaged": {}, "pemCertificate": P256_PEM if pq.cm_certificate == "self-p256" else P384_PEM, "sanDnsnames": [f"app.{project_id}.example"], "expireTime": _iso(-200)}
             asset("certificatemanager", "locations/global/certificates/cm-cert", data)
+            if pq.cm_map != "none" and "certificatemanager.googleapis.com/CertificateMapEntry" in asset_types:  # v20.4: the entry that serves it, by project number
+                entry = f"projects/{project_id}/locations/global/certificateMaps/cm-map/certificateMapEntries/cm-entry"
+                asset("certificatemanager", "locations/global/certificateMaps/cm-map/certificateMapEntries/cm-entry",
+                      {"name": entry, "hostname": f"app.{project_id}.example", "certificates": [f"projects/{number}/locations/global/certificates/cm-cert"], "state": "ACTIVE"})
         ring = f"projects/{project_id}/locations/{region}/keyRings/ring-main"
         if pq.authority != "none" and "privateca.googleapis.com/CertificateAuthority" in asset_types:
             name = f"projects/{project_id}/locations/{region}/caPools/pool-main/certificateAuthorities/ca-main"
@@ -2063,9 +2067,12 @@ class SyntheticGcp:
             asset("compute", "global/targetHttpProxies/edge-proxy", {"name": "edge-proxy", "selfLink": f"{compute}/global/targetHttpProxies/edge-proxy", "urlMap": f"{compute}/global/urlMaps/edge-map"})
         if edge.lb.startswith("https") and "compute.googleapis.com/TargetHttpsProxy" in asset_types:
             certificate = profile.serverless.certificate if profile.serverless else "none"  # v18.6
+            pq = profile.post_quantum
+            mapped = pq is not None and pq.cm_map == "attached" and pq.cm_certificate != "none"  # v20.4: the proxy serves the certificate map (sslCertificates then ignored)
             asset("compute", "global/targetHttpsProxies/edge-proxy", {"name": "edge-proxy", "selfLink": f"{compute}/global/targetHttpsProxies/edge-proxy", "urlMap": f"{compute}/global/urlMaps/edge-map",
                                                                      **({"sslPolicy": f"{compute}/global/sslPolicies/modern-tls"} if edge.lb == "https-modern" else {}),
-                                                                     **({"sslCertificates": [f"{compute}/global/sslCertificates/edge-cert"]} if certificate != "none" else {})})
+                                                                     **({"sslCertificates": [f"{compute}/global/sslCertificates/edge-cert"]} if certificate != "none" else {}),
+                                                                     **({"certificateMap": f"https://certificatemanager.googleapis.com/v1/projects/{project_id}/locations/global/certificateMaps/cm-map"} if mapped else {})})
         if edge.lb == "https-modern" and "compute.googleapis.com/SslPolicy" in asset_types:
             pq = profile.post_quantum.key_exchange if profile.post_quantum else "default"  # v20.2: the policy's key-exchange setting and floor
             asset("compute", "global/sslPolicies/modern-tls", {"name": "modern-tls", "selfLink": f"{compute}/global/sslPolicies/modern-tls",
