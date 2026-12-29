@@ -277,17 +277,14 @@ class Pace:
 
 def tls_samples(grouped, logging_api_of):
     """``{sample_key: sample}`` for every candidate endpoint: the first ``SAMPLED_ENDPOINTS`` read (``SAMPLERS`` at a time, ``SAMPLE_PACE``
-    apart), a failed read carrying ``error``, the ones beyond the cap ``skipped``. ``logging_api_of`` builds the Logging client, called only
-    when there is something to read."""
+    apart), a failed read carrying ``error``, the ones beyond the cap ``skipped``. ``logging_api_of`` builds a Logging client; it is called
+    **in the reading thread, once per read** and never when there is nothing to read — a discovery client rides on an ``httplib2`` transport,
+    which is not thread-safe: v20.4.0 shared one client between the two readers, and two overlapping reads failed (``[SSL] internal error``,
+    ``'NoneType' object has no attribute 'read'``) or aborted the worker process outright (v20.4.1)."""
     candidates = sample_candidates(grouped)
     samples = {sample_key(rule): {"skipped": True} for rule, _, _ in candidates[SAMPLED_ENDPOINTS:]}
     to_read = candidates[:SAMPLED_ENDPOINTS]
     if not to_read:
-        return samples
-    try:
-        logging_api = logging_api_of()
-    except Exception as e:  # noqa: BLE001 — no client, no sample: every row says so
-        samples.update({sample_key(rule): {"error": brief(e)} for rule, _, _ in to_read})
         return samples
     since = (datetime.now(timezone.utc) - timedelta(days=SAMPLE_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     pace = Pace(SAMPLE_PACE)
@@ -296,8 +293,8 @@ def tls_samples(grouped, logging_api_of):
         rule = candidate[0]
         pace.wait()
         try:
-            return sample_key(rule), read_sample(logging_api, rule["project_id"], rule["name"], since)
-        except Exception as e:  # noqa: BLE001 — one endpoint's failed read is one sentence in its row
+            return sample_key(rule), read_sample(logging_api_of(), rule["project_id"], rule["name"], since)
+        except Exception as e:  # noqa: BLE001 — one endpoint's failed read (or a client that cannot be built) is one sentence in its row
             logging.warning(f"{KEY_EXCHANGE_CHECK}: could not read the TLS share of {rule['name']} in {rule['project_id']}: {e}")
             return sample_key(rule), {"error": brief(e)}
 
