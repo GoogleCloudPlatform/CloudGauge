@@ -384,6 +384,8 @@ class PostQuantum:
     # v20.4: what the edge endpoint's request log holds when its backend service logs the TLS fields (``provider._tls_entries``):
     # "none" (no request logged) | "mixed" (one in ten still TLS 1.2) | "legacy" (TLS 1.0 and 1.1 clients too) | "all-13" (the floor can be raised)
     tls_mix: str = "none"
+    # v20.4: where the Certificate Manager certificate sits: "none" (in no map) | "attached" (an entry of map cm-map, which the edge HTTPS proxy serves) | "orphan" (an entry of a map no proxy serves)
+    cm_map: str = "none"
 
 
 @dataclass(frozen=True)
@@ -896,7 +898,7 @@ class SyntheticOrg:
             cm_certificate=rng.choice(["none", "none", "none", "self-p256", "self-p384", "managed"]),
             authority=rng.choice(["none", "none", "none", "rsa2048", "p384", "kms", "disabled"]),
             key_versions=tuple(name for name, probability in (("wrap-key", 0.25), ("mac-key", 0.15), ("pq-sign", 0.2), ("old-sign", 0.2)) if _chance(rng, probability)),
-            tls_mix=rng.choice(["mixed", "mixed", "legacy", "all-13", "none"]))  # v20.4 (drawn last again)
+            tls_mix=rng.choice(["mixed", "mixed", "legacy", "all-13", "none"]), cm_map=rng.choice(["none", "attached", "attached", "orphan"]))  # v20.4 (drawn last again)
 
         return ProjectProfile(
             index=index, project_id=project_id, display_name=f"Synthetic Project {index}",

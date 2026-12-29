@@ -70,11 +70,14 @@ def forwarding(name, proxy_kind, proxy, port=443, scheme='EXTERNAL_MANAGED', reg
     return compute(f'{where}/forwardingRules/{name}', {'name': name, 'loadBalancingScheme': scheme, 'portRange': f'{port}-{port}', 'target': f'{COMPUTE}/{where}/{proxy_kind}/{proxy}'})
 
 
-def https_proxy(name, policy=None, certificates=(), url_map='edge-map', region=None):
+def https_proxy(name, policy=None, certificates=(), url_map='edge-map', region=None, certificate_map=None, cm_certificates=()):
     where = f'regions/{region}' if region else 'global'
-    data = {'name': name, 'urlMap': f'{COMPUTE}/{where}/urlMaps/{url_map}', 'sslCertificates': [f'{COMPUTE}/{where}/sslCertificates/{c}' for c in certificates]}
+    data = {'name': name, 'urlMap': f'{COMPUTE}/{where}/urlMaps/{url_map}', 'sslCertificates': [f'{COMPUTE}/{where}/sslCertificates/{c}' for c in certificates]
+            + [f'//certificatemanager.googleapis.com/projects/{PROJECT}/locations/{region or "global"}/certificates/{c}' for c in cm_certificates]}
     if policy:
         data['sslPolicy'] = f'{COMPUTE}/{where}/sslPolicies/{policy}'
+    if certificate_map:
+        data['certificateMap'] = f'https://certificatemanager.googleapis.com/v1/projects/{PROJECT}/locations/global/certificateMaps/{certificate_map}'
     return compute(f'{where}/targetHttpsProxies/{name}', data)
 
 
@@ -118,11 +121,19 @@ def certificate(name, pem, kind='SELF_MANAGED', region=None):
     return compute(f'{where}/sslCertificates/{name}', data)
 
 
-def cm_certificate(name, pem, managed=False):
-    full = f'projects/{PROJECT}/locations/global/certificates/{name}'
+def cm_certificate(name, pem, managed=False, location='global'):
+    full = f'projects/{PROJECT}/locations/{location}/certificates/{name}'
     data = {'name': full, 'pemCertificate': pem, 'expireTime': '2027-03-01T10:00:00Z'}
     data.update({'managed': {'domains': ['app.example'], 'state': 'ACTIVE'}} if managed else {'selfManaged': {}})
-    return asset('certificatemanager', f'locations/global/certificates/{name}', data)
+    return asset('certificatemanager', f'locations/{location}/certificates/{name}', data)
+
+
+def cm_entry(map_name, name, certificates, hostname=None, number='385964405060'):
+    """A certificate map entry as the inventory shows it (2026-12-28): the certificates by **project number**, a hostname unless it is the primary entry."""
+    path = f'locations/global/certificateMaps/{map_name}/certificateMapEntries/{name}'
+    data = {'name': f'projects/{PROJECT}/{path}', 'certificates': [f'projects/{number}/locations/global/certificates/{c}' for c in certificates], 'state': 'ACTIVE'}
+    data.update({'hostname': hostname} if hostname else {'matcher': 'PRIMARY'})
+    return asset('certificatemanager', path, data)
 
 
 def authority(name, algorithm=None, state='ENABLED', kms_version=None, pem_chain=None, kind='SELF_SIGNED', pool='pool-main'):
@@ -374,8 +385,34 @@ def test_self_managed_certificates_below_the_floor_are_an_investigation_and_mana
     assert rows[0]['Fix'].startswith('reissue with an RSA-3072 or P-384 key at the next renewal through Certificate Manager (global Compute SSL certificates take RSA-2048 and P-256 only)')
     assert rows[1]['Detail'].startswith('ECDSA P-256 (on px;') and rows[2]['Detail'].startswith('RSA-2048 (not attached to a proxy;')
     assert f'gcloud compute ssl-certificates create r-2048-next --certificate=<cert.pem> --private-key=<key.pem> --region=asia-south1 --project={PROJECT}' in rows[3]['Fix']
-    assert rows[4]['Detail'].startswith('ECDSA P-256 (Certificate Manager, global; expires 2027-03-01)')
+    assert rows[4]['Detail'].startswith('ECDSA P-256 (Certificate Manager, global, in no certificate map; expires 2027-03-01)')
     assert rows[4]['Fix'] == f'reissue with an RSA-3072 or P-384 key at the next renewal: gcloud certificate-manager certificates update cm-p256 --certificate-file=<cert.pem> --private-key-file=<key.pem> --location=global --project={PROJECT}'
+
+
+def test_certificate_manager_certificates_are_placed_by_map_entry_and_proxy_and_a_mapped_proxy_ignores_its_ssl_certificates():
+    grouped = by_kind([
+        https_proxy('px-map', certificates=('rsa2048',), certificate_map='cmap'), https_proxy('px-plain', certificates=('p256', 'rsa2048')),
+        https_proxy('px-r', region='asia-south1', cm_certificates=('cm-regional',)), https_proxy('px-only-map', certificates=('only',), certificate_map='cmap'),
+        cm_entry('cmap', 'www', ('cm-p256', 'cm-p384'), 'www.example'), cm_entry('cmap', 'primary', ('cm-primary',)), cm_entry('lonely', 'old', ('cm-orphan',), 'old.example'),
+        cm_certificate('cm-p256', P256_PEM), cm_certificate('cm-p384', P384_PEM), cm_certificate('cm-primary', P256_PEM), cm_certificate('cm-orphan', P256_PEM),
+        cm_certificate('cm-loose', P256_PEM), cm_certificate('cm-regional', P256_PEM, location='asia-south1'),
+        certificate('rsa2048', RSA_2048_PEM), certificate('p256', P256_PEM), certificate('only', RSA_2048_PEM)])
+    served, placements = pqc.certificate_placements(grouped)
+    assert served == {f'{PROJECT}/global/sslCertificates/p256': ['px-plain'], f'{PROJECT}/global/sslCertificates/rsa2048': ['px-plain'],
+                      f'{PROJECT}/locations/asia-south1/certificates/cm-regional': ['px-r']}  # px-map and px-only-map serve a map: their sslCertificates are ignored
+    assert placements == {(PROJECT, 'global', 'cm-p256'): [('cmap', 'www.example', ['px-map', 'px-only-map'])], (PROJECT, 'global', 'cm-p384'): [('cmap', 'www.example', ['px-map', 'px-only-map'])],
+                          (PROJECT, 'global', 'cm-primary'): [('cmap', 'the primary entry', ['px-map', 'px-only-map'])], (PROJECT, 'global', 'cm-orphan'): [('lonely', 'old.example', [])]}
+    details = {r['Resource']: r['Detail'].split('):')[0] + ')' for r in pqc.signature_rows(grouped)}
+    assert details == {
+        'rsa2048': 'RSA-2048 (on px-plain; expires 2027-06-30)', 'p256': 'ECDSA P-256 (on px-plain; expires 2027-06-30)',
+        'only': 'RSA-2048 (listed on px-only-map, which serves certificate map cmap instead; expires 2027-06-30)',
+        'cm-p256': 'ECDSA P-256 (Certificate Manager, global, on px-map, px-only-map via map cmap for www.example; expires 2027-03-01)',
+        'cm-primary': 'ECDSA P-256 (Certificate Manager, global, on px-map, px-only-map via map cmap for the primary entry; expires 2027-03-01)',
+        'cm-orphan': 'ECDSA P-256 (Certificate Manager, global, in map lonely for old.example, which no proxy serves; expires 2027-03-01)',
+        'cm-loose': 'ECDSA P-256 (Certificate Manager, global, in no certificate map; expires 2027-03-01)',
+        'cm-regional': 'ECDSA P-256 (Certificate Manager, asia-south1, on px-r; expires 2027-03-01)'}  # cm-p384 is at the floor: no row
+    assert '--location=asia-south1' in {r['Resource']: r for r in pqc.signature_rows(grouped)}['cm-regional']['Fix']
+    assert 'certificatemanager.googleapis.com/CertificateMapEntry' in pqc.PQC_TYPES and 'certificatemanager.googleapis.com/CertificateMap' not in pqc.PQC_TYPES
 
 
 def test_certificate_authorities_are_judged_by_key_spec_kms_version_or_their_own_certificate():

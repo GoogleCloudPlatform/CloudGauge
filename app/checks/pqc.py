@@ -47,7 +47,11 @@ last ``SAMPLE_DAYS`` days, filtered by forwarding rule — is counted by negotia
 clients still appear. The read is bounded by construction: one ``entries.list`` call per endpoint, ``SAMPLED_ENDPOINTS`` endpoints per
 scan (the most exposed first: no policy or a TLS 1.0 floor, then 1.1, then 1.2), ``SAMPLERS`` in flight and ``SAMPLE_PACE`` apart for
 the Logging read quota. A failed read, or an endpoint beyond the cap, says so in its row; the *Hybrid key exchange already on* line
-states how many endpoints were sampled. ``roles/logging.viewer`` is the role the tool already holds for Detection.
+states how many endpoints were sampled. ``roles/logging.viewer`` is the role the tool already holds for Detection. The same release
+resolves a Certificate Manager certificate's attachment (:func:`certificate_placements`): the proxy names its certificate map
+(``certificateMap``), the map's entries name their certificates (``CertificateMapEntry.certificates``, by project number), so the
+Signatures row says *on proxy P via map M for host H*, *in map M, which no proxy serves* or *in no certificate map*; a Compute SSL
+certificate listed on a proxy that serves a certificate map is not served either (the API ignores ``sslCertificates`` then) and says so.
 """
 import concurrent.futures
 import logging
@@ -73,7 +77,8 @@ COMPUTE = "compute.googleapis.com/"
 # RegionBackendService are listing-only types (v18.6) — list_assets serves them from the listing.
 PQC_TYPES = [COMPUTE + t for t in ("ForwardingRule", "GlobalForwardingRule", "TargetHttpsProxy", "TargetSslProxy", "SslPolicy", "UrlMap",
                                    "BackendService", "RegionBackendService", "SslCertificate")] + [
-    "certificatemanager.googleapis.com/Certificate", "privateca.googleapis.com/CertificateAuthority", "cloudkms.googleapis.com/CryptoKeyVersion"]
+    "certificatemanager.googleapis.com/Certificate", "certificatemanager.googleapis.com/CertificateMapEntry",  # v20.4: the entries say which map serves a certificate
+    "privateca.googleapis.com/CertificateAuthority", "cloudkms.googleapis.com/CryptoKeyVersion"]
 
 DEFERRED, TLS_1_3 = "DEFERRED", "TLS_1_3"
 TLS_FIELDS = ("tls.protocol", "tls.cipher")  # the optional load-balancer log fields that carry the negotiated protocol and cipher
@@ -442,13 +447,46 @@ def key_exchange_rows(grouped, samples=None):
 
 # --- Post-Quantum Signatures ------------------------------------------------------------------------------------------
 
-def certificate_rows(grouped, row):
-    """Self-managed certificates below the floor: Compute SSL certificates (with the proxies that serve them) and Certificate Manager's."""
-    attached = {}
+def certificate_placements(grouped):
+    """v20.4: ``({certificate key: [proxy names]}, {(project_id, location, certificate name): [(map name, host, [proxy names])]})`` — where
+    the Compute SSL certificates are served (``sslCertificates`` of the proxies **without** a certificate map, which the API ignores otherwise)
+    and where the Certificate Manager certificates are: the map each entry belongs to (its name's path), the proxies that serve that map
+    (``certificateMap``), the entry's hostname (the primary entry has none). An entry names its certificates by project number; a map and
+    its certificates live in one project, so the entry's own project is the certificate's."""
+    served, maps_on = {}, {}
     for collection in ("targetHttpsProxies", "targetSslProxies"):
         for proxy in grouped.get(collection, []):
+            if proxy["data"].get("certificateMap"):
+                maps_on.setdefault(key(proxy["data"]["certificateMap"]), []).append(proxy["name"])
+                continue
             for link in proxy["data"].get("sslCertificates") or []:
-                attached.setdefault(key(link), []).append(proxy["name"])
+                served.setdefault(key(link), []).append(proxy["name"])
+    placements = {}
+    for entry in grouped.get("certificateMapEntries", []):
+        parts = key(entry["link"]).split("/")
+        map_key, map_name = "/".join(parts[:-2]), parts[-3] if len(parts) >= 3 else ""
+        host = entry["data"].get("hostname") or "the primary entry"
+        for path in entry["data"].get("certificates") or []:
+            segments = str(path).split("/")
+            location = segments[segments.index("locations") + 1] if "locations" in segments else "global"
+            placements.setdefault((entry["project_id"], location, segments[-1]), []).append((map_name, host, maps_on.get(map_key, [])))
+    return served, placements
+
+
+def ignored_on(grouped, certificate_key):
+    """The proxies that list the Compute SSL certificate but serve a certificate map instead: ``[(proxy name, map name)]``."""
+    found = []
+    for collection in ("targetHttpsProxies", "targetSslProxies"):
+        for proxy in grouped.get(collection, []):
+            if proxy["data"].get("certificateMap") and any(key(link) == certificate_key for link in proxy["data"].get("sslCertificates") or []):
+                found.append((proxy["name"], tail(proxy["data"]["certificateMap"])))
+    return found
+
+
+def certificate_rows(grouped, row):
+    """Self-managed certificates below the floor: Compute SSL certificates (with the proxies that serve them) and Certificate Manager's (with the
+    map, host and proxies that serve them — v20.4)."""
+    attached, placements = certificate_placements(grouped)
     for certificate in grouped.get("sslCertificates", []):
         data = certificate["data"]
         if data.get("managed") or str(data.get("type") or "SELF_MANAGED").upper() != "SELF_MANAGED":
@@ -458,7 +496,12 @@ def certificate_rows(grouped, row):
             continue
         proxies = attached.get(key(certificate["link"]), [])
         regional = certificate["region"] not in ("global", "")
-        where = f"on {', '.join(proxies)}" if proxies else "not attached to a proxy"
+        if proxies:
+            where = f"on {', '.join(proxies)}"
+        else:
+            ignored = ignored_on(grouped, key(certificate["link"]))
+            where = (f"listed on {', '.join(sorted({p for p, _ in ignored}))}, which serve{'s' if len(ignored) == 1 else ''} certificate map {', '.join(sorted({m for _, m in ignored}))} instead"
+                     if ignored else "not attached to a proxy")
         expires = str(data.get("expireTime") or "")[:10]
         if regional:
             fix = (f"reissue with an RSA-3072 or P-384 key at the next renewal: gcloud compute ssl-certificates create {certificate['name']}-next --certificate=<cert.pem> "
@@ -477,11 +520,18 @@ def certificate_rows(grouped, row):
         if not found or not found[1]:
             continue
         name = tail(certificate["name"])
+        location = certificate["region"] or "global"
+        direct = attached.get(key(certificate["link"]), [])  # a regional proxy can name a Certificate Manager certificate in sslCertificates
+        in_maps = placements.get((certificate["project_id"], location, name), [])
+        parts = [f"on {', '.join(proxies)} via map {map_name} for {host}" if proxies else f"in map {map_name} for {host}, which no proxy serves" for map_name, host, proxies in in_maps]
+        if direct:
+            parts.insert(0, f"on {', '.join(direct)}")
+        where = "; ".join(parts) if parts else "in no certificate map"
         row(certificate["project_id"], name, "Certificate key below the transition floor.",
-            f"{found[0]} (Certificate Manager, {certificate['region'] or 'global'}; expires {str(data.get('expireTime') or '')[:10] or 'unknown'}): CNSA 2.0 names RSA-3072 or P-384 "
+            f"{found[0]} (Certificate Manager, {location}, {where}; expires {str(data.get('expireTime') or '')[:10] or 'unknown'}): CNSA 2.0 names RSA-3072 or P-384 "
             f"for the transition years and ML-DSA after them. {PLANNING}",
             f"reissue with an RSA-3072 or P-384 key at the next renewal: gcloud certificate-manager certificates update {name} --certificate-file=<cert.pem> --private-key-file=<key.pem> "
-            f"--location={certificate['region'] or 'global'} --project={certificate['project_id']}", INVESTIGATION)
+            f"--location={location} --project={certificate['project_id']}", INVESTIGATION)
 
 
 def authority_key(data, algorithms):
