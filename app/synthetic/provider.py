@@ -537,11 +537,14 @@ class SyntheticGcp:
 
     def _h_logging_entries_list(self, kw, project_id):
         """``entries.list``: the Compute Engine operations that failed for capacity or quota (v17) over one project; v19.1: the week's
-        GKE control-plane and service-account Admin Activity entries under the organization, a folder or a project, by the filter."""
+        GKE control-plane and service-account Admin Activity entries under the organization, a folder or a project, by the filter;
+        v20.4: the edge endpoint's requests logged with the TLS fields (``_tls_entries``)."""
         body = kw.get("body") or {}
         log_filter = str(body.get("filter") or "")
         if 'resource.type="k8s_cluster"' in log_filter or "CreateServiceAccountKey" in log_filter:
             return self._detection_entries(body, log_filter)
+        if "http_load_balancer" in log_filter:
+            return self._tls_entries(body, log_filter)
         names = [name for name in body.get("resourceNames", []) if str(name).startswith("projects/")]
         project_id = names[0].split("/", 1)[1] if names else None
         self.call("logging", "entries.list", project_id=project_id, style="http")
@@ -558,6 +561,37 @@ class SyntheticGcp:
                                      "resourceName": f"projects/{project_id}/zones/{zone}/instances/vm-new-{n}",
                                      "request": {"machineType": MACHINE_TYPE_URL.format(project=project_id, zone=zone, machine_type=machine_type)}}})
         return {"entries": entries}
+
+    def _tls_entries(self, body, log_filter):
+        """v20.4: one page of the edge endpoint's request log, newest first, as the load balancer writes it — ``jsonPayload.tls.protocol`` and
+        ``tls.cipher`` on every entry, the project's ``tls_mix`` deciding the protocols. Only ``edge-fr`` logs anything; the page size is honoured."""
+        names = [name for name in body.get("resourceNames", []) if str(name).startswith("projects/")]
+        project_id = names[0].split("/", 1)[1] if names else None
+        self.call("logging", "entries.list", project_id=project_id, style="http")
+        profile = self.world.project(project_id) if project_id else None
+        match = re.search(r'forwarding_rule_name="([^"]+)"', log_filter)
+        rule = match.group(1) if match else ""
+        mix = profile.post_quantum.tls_mix if profile is not None and profile.post_quantum is not None else "none"
+        if rule != "edge-fr" or mix == "none":
+            return {}
+        protocols = {"mixed": [("TLSv1.3", "TLS_AES_256_GCM_SHA384", 9), ("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256", 1)],
+                     "legacy": [("TLSv1.3", "TLS_AES_256_GCM_SHA384", 6), ("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256", 3), ("TLSv1.1", "ECDHE-RSA-AES128-SHA", 1), ("TLSv1", "AES128-SHA", 1)],
+                     "all-13": [("TLSv1.3", "TLS_AES_128_GCM_SHA256", 1)]}[mix]
+        total = {"mixed": 400, "legacy": 220, "all-13": 1200}[mix]
+        cycle = [item for protocol, cipher, weight in protocols for item in [(protocol, cipher)] * weight]
+        entries = []
+        for n in range(min(total, int(body.get("pageSize") or total))):
+            protocol, cipher = cycle[n % len(cycle)]
+            entries.append({"timestamp": _iso(n / 96), "logName": f"projects/{project_id}/logs/requests",
+                            "resource": {"type": "http_load_balancer", "labels": {"project_id": project_id, "forwarding_rule_name": rule, "target_proxy_name": "edge-proxy",
+                                                                                  "url_map_name": "edge-map", "backend_service_name": "edge-bes", "zone": "global"}},
+                            "httpRequest": {"requestMethod": "GET", "status": 200, "protocol": "HTTP/2.0"},
+                            "jsonPayload": {"@type": "type.googleapis.com/google.cloud.loadbalancing.type.LoadBalancerLogEntry", "statusDetails": "response_sent_by_backend",
+                                            "tls": {"protocol": protocol, "cipher": cipher}}})
+        response = {"entries": entries}
+        if len(entries) < total:
+            response["nextPageToken"] = "more"
+        return response
 
     def _detection_entries(self, body, log_filter):
         """v19.1: the Admin Activity entries of the scope's projects in the drawn shapes — the customer's and Google's own, which the rules leave out."""

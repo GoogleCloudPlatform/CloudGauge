@@ -20,14 +20,22 @@
 - ``testing_app``: ``create_app()`` in the testing profile (no startup calls).
 - ``client``: ``prod_app``'s test client, which the route and worker tests
   send their requests to.
+- ``no_sample_pace`` (autouse): the v20.4 TLS-share reads start ``pqc.SAMPLE_PACE`` seconds apart for the Logging read quota; the
+  fakes answer at once, so the suite would only be sleeping — the pace is zero unless a test sets it.
 """
 import pytest
 
 import fakes
 from app import create_app
+from app.checks import pqc
 from app.services import gcp as gcp_clients
 from app.services import gemini as gemini_service
 from helpers import DEPLOYED_ENV, set_env
+
+
+@pytest.fixture(autouse=True)
+def no_sample_pace(monkeypatch):
+    monkeypatch.setattr(pqc, 'SAMPLE_PACE', 0.0)
 
 
 @pytest.fixture

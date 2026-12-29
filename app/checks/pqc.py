@@ -38,10 +38,23 @@ project, no connection to any endpoint, no source scan (ADR-064):
   migrate and are not judged; post-quantum algorithms (``PQ_SIGN_*``, ``ML_KEM_*``, ``KEM_XWING``) produce no row.
 
 A KMS key is judged by its **enabled versions** (``CryptoKeyVersion``), not by its template: a key whose versions are all destroyed or
-disabled is inert, and an asymmetric key carries no ``primary`` in the inventory. Nothing here opens a connection, reads a log or scans
-source: the records are a reading of settings, kept honest by reading the key material from the certificates' own PEM.
+disabled is inert, and an asymmetric key carries no ``primary`` in the inventory. Nothing here opens a connection or scans source: the
+records are a reading of settings, kept honest by reading the key material from the certificates' own PEM.
+
+v20.4 (ADR-066): the one number the TLS 1.2 row asks for is read, not asked for. For an external HTTPS endpoint below the TLS 1.3 floor
+whose backend services log the TLS fields, one page of the load balancer's own request log — the newest ``SAMPLE_SIZE`` requests of the
+last ``SAMPLE_DAYS`` days, filtered by forwarding rule — is counted by negotiated protocol, and the row's Detail says whether legacy
+clients still appear. The read is bounded by construction: one ``entries.list`` call per endpoint, ``SAMPLED_ENDPOINTS`` endpoints per
+scan (the most exposed first: no policy or a TLS 1.0 floor, then 1.1, then 1.2), ``SAMPLERS`` in flight and ``SAMPLE_PACE`` apart for
+the Logging read quota. A failed read, or an endpoint beyond the cap, says so in its row; the *Hybrid key exchange already on* line
+states how many endpoints were sampled. ``roles/logging.viewer`` is the role the tool already holds for Detection.
 """
+import concurrent.futures
 import logging
+import threading
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -65,6 +78,16 @@ PQC_TYPES = [COMPUTE + t for t in ("ForwardingRule", "GlobalForwardingRule", "Ta
 DEFERRED, TLS_1_3 = "DEFERRED", "TLS_1_3"
 TLS_FIELDS = ("tls.protocol", "tls.cipher")  # the optional load-balancer log fields that carry the negotiated protocol and cipher
 L7_PROTOCOLS = ("HTTP", "HTTPS", "HTTP2", "H2C")
+# v20.4: the TLS 1.3 share, from one page of the load balancer's request log per endpoint (module docstring, ADR-066).
+SAMPLE_SIZE = 1000  # the newest logged requests read per endpoint: one entries.list page, never a second
+SAMPLE_DAYS = 7  # how far back that page may reach: a quiet endpoint needs the week to show its legacy clients
+SAMPLED_ENDPOINTS = 100  # endpoints sampled per scan, the most exposed first; the rest say so in their row
+SAMPLERS = 2  # reads in flight
+SAMPLE_PACE = 1.0  # seconds between the starts of two reads: the Logging API allows 60 entries.list calls a minute per project
+LB_LOG_TYPES = ("http_load_balancer", "http_external_regional_lb_rule")  # the global and the regional external Application Load Balancer
+ENTRY_FIELDS = "entries(timestamp,jsonPayload),nextPageToken"  # a partial response; the API refuses a mask inside jsonPayload
+FLOOR_RANK = {"TLS_1_0": 0, "TLS_1_1": 1, "TLS_1_2": 2}  # the lower the floor, the sooner the endpoint is sampled
+MEASURE = "Measure the TLS 1.3 share in the load balancer logs before raising the floor."
 RSA_FLOOR_BITS = 3072
 CURVES_AT_FLOOR = ("secp384r1", "secp521r1")
 CURVE_LABELS = {"secp256r1": "P-256", "secp384r1": "P-384", "secp521r1": "P-521", "secp256k1": "secp256k1"}
@@ -147,12 +170,175 @@ def endpoints_of(grouped):
 
 def https_services(grouped, endpoints):
     """The backend services the external HTTPS endpoints route to (``key`` form): the URL maps of their proxies, every service they name."""
-    maps = {key(proxy["data"].get("urlMap")) for _, kind, proxy, _ in endpoints if kind == "https"}
+    maps = services_by_map(grouped)
     services = set()
-    for url_map in grouped.get("urlMaps", []):
-        if key(url_map["link"]) in maps:
-            services.update(url_map_services(url_map["data"]))
+    for _, kind, proxy, _ in endpoints:
+        if kind == "https":
+            services.update(maps.get(key(proxy["data"].get("urlMap")), ()))
     return services
+
+
+def services_by_map(grouped):
+    """``{URL map key: {backend service key}}`` — every service each map can route to."""
+    return {key(url_map["link"]): set(url_map_services(url_map["data"])) for url_map in grouped.get("urlMaps", [])}
+
+
+def logs_tls_fields(data):
+    """The backend service logs ``tls.protocol`` and ``tls.cipher``: logging on, and every optional field or those two named."""
+    log = data.get("logConfig") or {}
+    mode = str(log.get("optionalMode") or "EXCLUDE_ALL_OPTIONAL").upper()
+    fields = {str(field).lower() for field in log.get("optionalFields") or []}
+    return bool(log.get("enable")) and (mode == "INCLUDE_ALL_OPTIONAL" or (mode == "CUSTOM" and set(TLS_FIELDS) <= fields))
+
+
+def policy_terms(policy):
+    """``(post-quantum mode, minimum TLS version)`` of an SSL policy's data, ``None`` read as the defaults (DEFAULT, TLS_1_0)."""
+    return str((policy or {}).get("postQuantumKeyExchange") or "DEFAULT").upper(), str((policy or {}).get("minTlsVersion") or "TLS_1_0").upper()
+
+
+# --- the TLS 1.3 share (v20.4) ----------------------------------------------------------------------------------------
+
+def sample_key(rule):
+    return rule["project_id"], rule["region"], rule["name"]
+
+
+def sample_candidates(grouped):
+    """The endpoints whose TLS 1.3 share is worth reading, the most exposed first: external HTTPS endpoints below the TLS 1.3 floor (a
+    DEFERRED policy is its own row and needs no measurement) at least one of whose backend services logs the TLS fields — ``[(rule, proxy,
+    minimum)]``, ordered by floor (no policy or TLS 1.0, then 1.1, then 1.2), project and name."""
+    logged = {key(s["link"]) for s in grouped.get("backendServices", [])
+              if is_external(s["data"]) and str(s["data"].get("protocol") or "").upper() in L7_PROTOCOLS and logs_tls_fields(s["data"])}
+    maps = services_by_map(grouped)
+    found = []
+    for rule, kind, proxy, policy in endpoints_of(grouped):
+        mode, minimum = policy_terms(policy)
+        if kind != "https" or mode == DEFERRED or minimum == TLS_1_3 or not maps.get(key(proxy["data"].get("urlMap")), set()) & logged:
+            continue
+        found.append((rule, proxy, minimum))
+    found.sort(key=lambda candidate: (FLOOR_RANK.get(candidate[2], 2), candidate[0]["project_id"], candidate[0]["name"]))
+    return found
+
+
+def protocol_label(protocol):
+    """``TLSv1.2`` → ``TLS 1.2``, ``TLSv1`` → ``TLS 1.0``; anything else as logged."""
+    text = str(protocol or "unknown")
+    if text.upper().startswith("TLSV"):
+        version = text[4:]
+        return f"TLS {version if '.' in version else version + '.0'}"
+    return text
+
+
+def percent(n, total):
+    """A rounded share that never says 0% for something or 100% for not everything."""
+    rounded = round(100.0 * n / total)
+    if n and not rounded:
+        return "<1%"
+    if n != total and rounded == 100:
+        return ">99%"
+    return f"{rounded}%"
+
+
+def tls_filter(rule_name, since):
+    """The log filter of one endpoint's requests logged with the negotiated protocol, newest first by the caller's ``orderBy``."""
+    types = " OR ".join(f'"{t}"' for t in LB_LOG_TYPES)
+    return f'resource.type=({types}) AND resource.labels.forwarding_rule_name="{rule_name}" AND jsonPayload.tls.protocol:* AND timestamp>="{since}"'
+
+
+def read_sample(logging_api, project_id, rule_name, since):
+    """``{counts: {protocol label: requests}, since: the oldest request's time}`` over the newest ``SAMPLE_SIZE`` requests of the endpoint
+    logged with the TLS fields — one ``entries.list`` page in the forwarding rule's project, where the load balancer writes its log."""
+    body = {"resourceNames": [f"projects/{project_id}"], "filter": tls_filter(rule_name, since), "orderBy": "timestamp desc", "pageSize": SAMPLE_SIZE}
+    response = logging_api.entries().list(body=body, fields=ENTRY_FIELDS).execute() or {}
+    entries = response.get("entries") or []
+    counts = Counter(protocol_label(((entry.get("jsonPayload") or {}).get("tls") or {}).get("protocol")) for entry in entries)
+    oldest = str(entries[-1].get("timestamp") or "")[:16].replace("T", " ") if entries else ""
+    return {"counts": counts, "since": f"{oldest} UTC" if oldest else ""}
+
+
+class Pace:
+    """Starts at least ``seconds`` apart, across threads."""
+
+    def __init__(self, seconds):
+        self.seconds, self.next, self.lock = seconds, 0.0, threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            delay = max(0.0, self.next - now)
+            self.next = max(now, self.next) + self.seconds
+        if delay:
+            time.sleep(delay)
+
+
+def tls_samples(grouped, logging_api_of):
+    """``{sample_key: sample}`` for every candidate endpoint: the first ``SAMPLED_ENDPOINTS`` read (``SAMPLERS`` at a time, ``SAMPLE_PACE``
+    apart), a failed read carrying ``error``, the ones beyond the cap ``skipped``. ``logging_api_of`` builds the Logging client, called only
+    when there is something to read."""
+    candidates = sample_candidates(grouped)
+    samples = {sample_key(rule): {"skipped": True} for rule, _, _ in candidates[SAMPLED_ENDPOINTS:]}
+    to_read = candidates[:SAMPLED_ENDPOINTS]
+    if not to_read:
+        return samples
+    try:
+        logging_api = logging_api_of()
+    except Exception as e:  # noqa: BLE001 — no client, no sample: every row says so
+        samples.update({sample_key(rule): {"error": brief(e)} for rule, _, _ in to_read})
+        return samples
+    since = (datetime.now(timezone.utc) - timedelta(days=SAMPLE_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pace = Pace(SAMPLE_PACE)
+
+    def read(candidate):
+        rule = candidate[0]
+        pace.wait()
+        try:
+            return sample_key(rule), read_sample(logging_api, rule["project_id"], rule["name"], since)
+        except Exception as e:  # noqa: BLE001 — one endpoint's failed read is one sentence in its row
+            logging.warning(f"{KEY_EXCHANGE_CHECK}: could not read the TLS share of {rule['name']} in {rule['project_id']}: {e}")
+            return sample_key(rule), {"error": brief(e)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=SAMPLERS) as executor:
+        samples.update(dict(executor.map(read, to_read)))
+    return samples
+
+
+def brief(error):
+    """The first line of an error, at most 160 characters: an HttpError's full text would swallow the row."""
+    text = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
+    return text if len(text) <= 160 else text[:157] + "..."
+
+
+def share_sentence(sample):
+    """What the sample says, for the Detail of the *TLS 1.2 still accepted* row: ``None`` when no backend service of the endpoint logs the fields."""
+    if sample is None:
+        return MEASURE
+    if sample.get("skipped"):
+        return f"Not sampled this scan: the scan samples the {SAMPLED_ENDPOINTS} most exposed endpoints that log the TLS fields."
+    if sample.get("error"):
+        return f"The TLS 1.3 share could not be read this scan ({sample['error']})."
+    counts = sample["counts"]
+    total = sum(counts.values())
+    if not total:
+        return f"No request logged with the TLS fields in the last {SAMPLE_DAYS} days — nothing to measure yet."
+    legacy = total - counts.get("TLS 1.3", 0)
+    if not legacy:
+        return (f"The {total:,} request{'s' if total != 1 else ''} logged since {sample['since']} {'were all' if total != 1 else 'was'} TLS 1.3 — "
+                "no legacy client in the sample; the floor can be raised.")
+    parts = ", ".join(f"{percent(n, total)} {label}" for label, n in sorted(counts.items(), key=lambda item: (item[1], item[0]), reverse=True))
+    return f"The {total:,} request{'s' if total != 1 else ''} logged since {sample['since']}: {parts} — legacy clients still appear; raise the floor only when they are gone."
+
+
+def sample_clean(sample):
+    return bool(sample) and "counts" in sample and sum(sample["counts"].values()) > 0 and set(sample["counts"]) == {"TLS 1.3"}
+
+
+def sampled_line(samples):
+    """How many endpoints the scan sampled, for the *Hybrid key exchange already on* line; empty when nothing was there to sample."""
+    if not samples:
+        return ""
+    read = sum(1 for sample in samples.values() if "counts" in sample)
+    capped = f" (the scan samples the {SAMPLED_ENDPOINTS} most exposed)" if len(samples) > SAMPLED_ENDPOINTS else ""
+    return (f" The TLS 1.3 share was read for {read} of {len(samples)} endpoint{'s' if len(samples) != 1 else ''} below the TLS 1.3 floor that log "
+            f"the TLS fields{capped}.")
 
 
 def kms_keys(grouped):
@@ -192,9 +378,11 @@ def kms_fix(fact, suffix, purpose, algorithm, note):
 
 # --- Post-Quantum Key Exchange ----------------------------------------------------------------------------------------
 
-def key_exchange_rows(grouped):
-    """The *Post-Quantum Key Exchange* rows; see the module docstring."""
+def key_exchange_rows(grouped, samples=None):
+    """The *Post-Quantum Key Exchange* rows; see the module docstring. ``samples`` is :func:`tls_samples`' reading of the endpoints below the
+    floor that log the TLS fields — without it (or for an endpoint that logs nothing) the TLS 1.2 row asks for the measurement."""
     rows = []
+    samples = samples or {}
 
     def row(project_id, resource, issue, detail, fix, status):
         rows.append({"Project": project_id, "Resource": resource, "Issue": issue, "Detail": detail, "Fix": fix, "_status": status})
@@ -205,8 +393,7 @@ def key_exchange_rows(grouped):
         flag = "target-https-proxies" if kind == "https" else "target-ssl-proxies"
         policy_name = tail(proxy["data"].get("sslPolicy")) if proxy["data"].get("sslPolicy") else ""
         where = location_flag(proxy)  # a regional proxy takes a regional policy, a global one a global policy
-        mode = str((policy or {}).get("postQuantumKeyExchange") or "DEFAULT").upper()
-        minimum = str((policy or {}).get("minTlsVersion") or "TLS_1_0").upper()
+        mode, minimum = policy_terms(policy)
         endpoint = f"{rule['name']} → {proxy['name']}"
         port = rule["data"].get("portRange") or ",".join(rule["data"].get("ports") or []) or "443"
         if "-" in port and len(set(port.split("-"))) == 1:
@@ -218,25 +405,21 @@ def key_exchange_rows(grouped):
                 f"gcloud compute ssl-policies update {policy_name} --post-quantum-key-exchange=ENABLED {where} --project={rule['project_id']}", ACTION_REQUIRED)
         elif minimum != TLS_1_3:
             accepts = f"SSL policy {policy_name} allows TLS {tls_label(minimum)} and up" if policy is not None else "no SSL policy: the default allows TLS 1.0 and up"
+            sample = samples.get(sample_key(rule))
+            when = "# the sampled requests were all TLS 1.3" if sample_clean(sample) else "# once the logged TLS 1.3 share says the legacy clients are gone"
             row(rule["project_id"], endpoint, "TLS 1.2 still accepted at the edge.",
-                f"{accepts}; the hybrid key exchange is TLS 1.3-only, so a client that negotiates 1.2 gets a classical one. "
-                "Measure the TLS 1.3 share in the load balancer logs before raising the floor.",
+                f"{accepts}; the hybrid key exchange is TLS 1.3-only, so a client that negotiates 1.2 gets a classical one. {share_sentence(sample)}",
                 f"gcloud compute ssl-policies create tls13-pq --profile=RESTRICTED --min-tls-version=1.3 --post-quantum-key-exchange=ENABLED {where} --project={rule['project_id']} && "
-                f"gcloud compute {flag} update {proxy['name']} --ssl-policy=tls13-pq {where} --project={rule['project_id']}  "
-                "# once the logged TLS 1.3 share says the legacy clients are gone", INVESTIGATION)
+                f"gcloud compute {flag} update {proxy['name']} --ssl-policy=tls13-pq {where} --project={rule['project_id']}  {when}", INVESTIGATION)
         else:
             ready += 1
 
     served = https_services(grouped, endpoints)
     for service in grouped.get("backendServices", []):
         data = service["data"]
-        if not is_external(data) or str(data.get("protocol") or "").upper() not in L7_PROTOCOLS or key(service["link"]) not in served:
+        if not is_external(data) or str(data.get("protocol") or "").upper() not in L7_PROTOCOLS or key(service["link"]) not in served or logs_tls_fields(data):
             continue
         log = data.get("logConfig") or {}
-        mode = str(log.get("optionalMode") or "EXCLUDE_ALL_OPTIONAL").upper()
-        fields = {str(field).lower() for field in log.get("optionalFields") or []}
-        if log.get("enable") and (mode == "INCLUDE_ALL_OPTIONAL" or (mode == "CUSTOM" and set(TLS_FIELDS) <= fields)):
-            continue
         why = "logging is off" if not log.get("enable") else f"the optional fields {' and '.join(TLS_FIELDS)} are not logged"
         row(service["project_id"], service["name"], "TLS fields not logged.",
             f"backend service {service['name']}: {why} — the share of TLS 1.3 clients, the one number that says whether the floor can be raised, cannot be read from its logs.",
@@ -253,7 +436,7 @@ def key_exchange_rows(grouped):
     if endpoints and rows:
         row("—", "external edge", "Hybrid key exchange already on.",
             f"{ready} of {len(endpoints)} external HTTPS/SSL endpoint{'s' if len(endpoints) != 1 else ''} negotiate X25519MLKEM768 with TLS 1.3 clients and accept nothing below TLS 1.3; "
-            "Cloud Run, Cloud Functions, App Engine and every other Google-front-end endpoint negotiate it by default.", "—", INFORMATIONAL)
+            f"Cloud Run, Cloud Functions, App Engine and every other Google-front-end endpoint negotiate it by default.{sampled_line(samples)}", "—", INFORMATIONAL)
     return rows
 
 
@@ -376,7 +559,8 @@ def signature_rows(grouped):
 # --- the check --------------------------------------------------------------------------------------------------------
 
 def check_post_quantum(scope, scope_id, job_id, *, sink):
-    """Writes *Post-Quantum Key Exchange* and *Post-Quantum Signatures* from one inventory read under the scope."""
+    """Writes *Post-Quantum Key Exchange* and *Post-Quantum Signatures* from one inventory read under the scope — and, for the endpoints below
+    the TLS 1.3 floor that log the TLS fields, one page of the load balancer's request log each (v20.4)."""
     print(f"🔐 [{job_id}] Checking {KEY_EXCHANGE_CHECK} and {SIGNATURES_CHECK} under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
@@ -387,5 +571,6 @@ def check_post_quantum(scope, scope_id, job_id, *, sink):
         for check in PQC_CHECKS:
             sink.write_finding(job_id, check.replace(" ", "_"), {"Check": check, "Finding": [{"Error": str(e)}], "Status": "Error"})
         return
-    write_rows(sink, job_id, KEY_EXCHANGE_CHECK, key_exchange_rows(grouped), key_exchange_all_clear(len(endpoints_of(grouped))))
+    samples = tls_samples(grouped, lambda: gcp.api_build("logging", "v2", credentials=credentials))
+    write_rows(sink, job_id, KEY_EXCHANGE_CHECK, key_exchange_rows(grouped, samples), key_exchange_all_clear(len(endpoints_of(grouped))))
     write_rows(sink, job_id, SIGNATURES_CHECK, signature_rows(grouped), SIGNATURES_ALL_CLEAR)

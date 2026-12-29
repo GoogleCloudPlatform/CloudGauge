@@ -381,6 +381,9 @@ class PostQuantum:
     cm_certificate: str  # a Certificate Manager certificate: "none" | "self-p256" | "self-p384" | "managed"
     authority: str  # a Certificate Authority Service CA: "none" | "rsa2048" | "p384" | "kms" (its key a listed Cloud KMS version) | "disabled" (no keySpec, judged by its certificate)
     key_versions: tuple  # extra Cloud KMS keys on ring-main, by fixture name: "wrap-key" (RSA decrypt) | "mac-key" (HMAC-SHA1) | "pq-sign" (ML-DSA) | "old-sign" (destroyed)
+    # v20.4: what the edge endpoint's request log holds when its backend service logs the TLS fields (``provider._tls_entries``):
+    # "none" (no request logged) | "mixed" (one in ten still TLS 1.2) | "legacy" (TLS 1.0 and 1.1 clients too) | "all-13" (the floor can be raised)
+    tls_mix: str = "none"
 
 
 @dataclass(frozen=True)
@@ -892,7 +895,8 @@ class SyntheticOrg:
             certificate_key=rng.choice(["rsa2048", "rsa2048", "p256", "rsa3072", "p384"]),
             cm_certificate=rng.choice(["none", "none", "none", "self-p256", "self-p384", "managed"]),
             authority=rng.choice(["none", "none", "none", "rsa2048", "p384", "kms", "disabled"]),
-            key_versions=tuple(name for name, probability in (("wrap-key", 0.25), ("mac-key", 0.15), ("pq-sign", 0.2), ("old-sign", 0.2)) if _chance(rng, probability)))
+            key_versions=tuple(name for name, probability in (("wrap-key", 0.25), ("mac-key", 0.15), ("pq-sign", 0.2), ("old-sign", 0.2)) if _chance(rng, probability)),
+            tls_mix=rng.choice(["mixed", "mixed", "legacy", "all-13", "none"]))  # v20.4 (drawn last again)
 
         return ProjectProfile(
             index=index, project_id=project_id, display_name=f"Synthetic Project {index}",

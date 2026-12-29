@@ -238,7 +238,7 @@ app/
 │   ├── support.py       #   Support Cases, Case Hygiene — the open cases from the Cloud Support API (v19.2)
 │   ├── org_policy_exceptions.py # Organization Policy Exceptions — every policy set under the scope, inheritance computed in memory (v19.3)
 │   ├── bucket_logging.py #  Bucket Logging — usage logging × Data Access logs per project (v19.3)
-│   ├── pqc.py           #   Post-Quantum Key Exchange, Post-Quantum Signatures — one inventory read under the scope (v20.2)
+│   ├── pqc.py           #   Post-Quantum Key Exchange, Post-Quantum Signatures — one inventory read under the scope (v20.2); one log page per sampled endpoint (v20.4)
 │   └── not_checked.py   #   The projects a check could not cover, reported as "Projects not checked"
 ├── services/            # gcp.py (clients), tasks.py (Cloud Tasks: the queue, the named tasks, the v20 enqueue retry), results_store.py (the bucket: findings, status, reports, per-scope scan summaries, schedule notes), resource_manager.py (scope listing, projects in scope, folder membership reconciled with Resource Manager, v15.4), org_policies.py, gemini.py, insights.py, worker_url.py, bigquery_export.py (the scans' export, v17), schedules.py (scheduled scans and the one-scan-per-scope lock, v17), user_agent.py (the API attribution identifier, v18.8.1), rate_limits.py (the HTTP 429 counter behind every client, v20.1)
 ├── reporting/           # context.py (the view-model: checks grouped and scored, coverage, the caps), html_report.py and csv_report.py (the two reports); layouts.py lays out a check's table (v14.1); changes.py compares two scans (v15); scorecard.py builds the Scorecard page and its exports (v15.1); scoring.py is the score rule (v15.2); history.py builds the history page (v17)
