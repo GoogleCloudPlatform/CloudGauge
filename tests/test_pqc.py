@@ -18,6 +18,7 @@ P-256 certificates, a Certificate Manager certificate, a DevOps CA, Cloud KMS ve
 X-Wing), and the check end to end.
 """
 import re
+import threading
 import time
 from types import SimpleNamespace
 
@@ -306,12 +307,19 @@ def test_tls_samples_reads_the_most_exposed_endpoints_up_to_the_cap_paced_and_ma
     monkeypatch.setattr(pqc, 'SAMPLED_ENDPOINTS', 2)
     monkeypatch.setattr(pqc, 'SAMPLE_PACE', 0.05)
     grouped = by_kind(SAMPLED_EDGE)
-    logs = Logs({'fr-bare': {'entries': [entry('TLSv1.3', 0), entry('TLSv1.2', 1)]}, 'fr-old': RuntimeError('<HttpError 429 when requesting entries returned "Quota exceeded">')})
-    samples = pqc.tls_samples(grouped, lambda: logs)
+    answers = {'fr-bare': {'entries': [entry('TLSv1.3', 0), entry('TLSv1.2', 1)]}, 'fr-old': RuntimeError('<HttpError 429 when requesting entries returned "Quota exceeded">')}
+    built = []  # (client, thread) per factory call: v20.4.1 — one client per read, built in the reading thread (httplib2 is not thread-safe)
+
+    def client():
+        built.append((Logs(answers), threading.get_ident()))
+        return built[-1][0]
+    samples = pqc.tls_samples(grouped, client)
     assert samples == {(PROJECT, 'global', 'fr-bare'): {'counts': {'TLS 1.3': 1, 'TLS 1.2': 1}, 'since': '2026-12-27 06:31 UTC'},
                        (PROJECT, 'global', 'fr-old'): {'error': '<HttpError 429 when requesting entries returned "Quota exceeded">'},
                        (PROJECT, 'global', 'fr-modern'): {'skipped': True}}  # beyond the cap: never read
-    assert len(logs.started) == 2 and logs.started[1] - logs.started[0] >= 0.045  # the two reads started SAMPLE_PACE apart
+    assert len(built) == 2 and built[0][0] is not built[1][0] and all(ident != threading.get_ident() for _, ident in built)
+    started = sorted(t for logs, _ in built for t in logs.started)
+    assert len(started) == 2 and started[1] - started[0] >= 0.045  # the two reads started SAMPLE_PACE apart
 
     def no_client():
         raise AssertionError('no client when there is nothing to read')
