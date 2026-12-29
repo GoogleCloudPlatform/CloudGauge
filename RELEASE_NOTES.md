@@ -8,8 +8,28 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.4.0`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.4.1`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.4.1 — The sampled reads build their client per read
+
+A correction to v20.4.0, which was built, canaried and **never promoted**: on its canary the two
+sampled endpoints were read at the same moment through one Logging client shared by the two reader
+threads. A discovery client rides on an `httplib2` transport, which is not thread-safe — one read failed
+with `[SSL] internal error`, the other with `'NoneType' object has no attribute 'read'`, and the worker
+process aborted (`Uncaught signal: 6`), after which Cloud Tasks retried the task and the scan's findings
+were written twice for every check that had finished before the abort. Reproduced in seconds against the
+sandbox: a shared client with two threads dies with `free(): corrupted unsorted chunks`; a client built
+per read passes every round.
+
+### Changed
+
+- **Post-Quantum Key Exchange**: each TLS-share read builds its own Logging client, in the reading thread
+  — the rule Detection (v19.1) already followed, now the module's (ADR-066 › Consequences). A client that
+  cannot be built is one sentence in that endpoint's row, like a failed read. Nothing else changes; no
+  row text, status, role, API or variable.
+
+The v20.4.0 notes below describe what this release carries.
 
 ## v20.4.0 — Post-quantum readiness, phase 2
 
