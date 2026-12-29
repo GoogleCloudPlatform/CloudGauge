@@ -17,6 +17,8 @@ shapes Asset Inventory returns (confirmed against a sandbox on 2026-12-17: an SS
 P-256 certificates, a Certificate Manager certificate, a DevOps CA, Cloud KMS versions on RSA-OAEP, P-256, HMAC-SHA1, ML-DSA-65 and
 X-Wing), and the check end to end.
 """
+import re
+import time
 from types import SimpleNamespace
 
 from app.checks import pqc, registry
@@ -210,6 +212,140 @@ def test_the_tls_fields_row_covers_the_backend_services_an_external_https_endpoi
     assert rows[0]['Fix'] == f'gcloud compute backend-services update bes-plain --enable-logging --logging-optional=CUSTOM --logging-optional-fields=tls.protocol,tls.cipher --global --project={PROJECT}'
     assert rows[1]['Detail'].startswith('backend service bes-off: logging is off') and '--logging-sample-rate=1' in rows[1]['Fix']
     assert 'the optional fields tls.protocol and tls.cipher are not logged' in rows[2]['Detail']
+
+
+# --- the TLS 1.3 share (v20.4) ---------------------------------------------------------------------------------------------------------
+
+SAMPLED_EDGE = [  # three endpoints below the floor that log the fields (bare: no policy; old: TLS 1.1; modern: TLS 1.2) and the ones the sample leaves alone
+    forwarding('fr-modern', 'targetHttpsProxies', 'px-modern'), https_proxy('px-modern', 'modern'), policy('modern'),
+    forwarding('fr-bare', 'targetHttpsProxies', 'px-bare'), https_proxy('px-bare'),
+    forwarding('fr-old', 'targetHttpsProxies', 'px-old'), https_proxy('px-old', 'old'), policy('old', 'TLS_1_1', 'COMPATIBLE'),
+    forwarding('fr-deferred', 'targetHttpsProxies', 'px-deferred'), https_proxy('px-deferred', 'deferred'), policy('deferred', pq='DEFERRED'),
+    forwarding('fr-ready', 'targetHttpsProxies', 'px-ready'), https_proxy('px-ready', 'strict'), policy('strict', 'TLS_1_3', 'RESTRICTED', 'ENABLED'),
+    forwarding('fr-quiet', 'targetHttpsProxies', 'px-quiet'), https_proxy('px-quiet', 'modern', url_map='quiet-map'),  # its only service logs no TLS field
+    forwarding('fr-ssl', 'targetSslProxies', 'px-ssl'), ssl_proxy('px-ssl', 'modern'),
+    url_map('edge-map', 'bes-plain', ['bes-custom']), url_map('quiet-map', 'bes-plain'), backend('bes-plain'), backend('bes-custom', optional='CUSTOM', fields=('tls.protocol', 'tls.cipher'))]
+
+
+def entry(protocol, days_ago, cipher='TLS_AES_256_GCM_SHA384'):
+    stamp = f'2026-12-{28 - days_ago:02d}T06:31:22.448877Z'
+    return {'timestamp': stamp, 'jsonPayload': {'tls': {'protocol': protocol, 'cipher': cipher}} if protocol else {}}
+
+
+class Logs:
+    """``logging_api.entries().list(body=..., fields=...).execute()``: one answer per forwarding rule, an exception where the test plants one."""
+
+    def __init__(self, answers):
+        self.answers, self.requests, self.started = answers, [], []
+
+    def entries(self):
+        return self
+
+    def list(self, body, fields=None):
+        self.started.append(time.monotonic())
+        self.requests.append((body, fields))
+        rule = re.search(r'forwarding_rule_name="([^"]+)"', body['filter']).group(1)
+        answer = self.answers.get(rule, {})
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(execute=lambda: answer)
+
+
+def test_sample_candidates_are_the_https_endpoints_below_the_floor_that_log_the_fields_most_exposed_first():
+    grouped = by_kind(SAMPLED_EDGE)
+    assert [(rule['name'], proxy['name'], minimum) for rule, proxy, minimum in pqc.sample_candidates(grouped)] == [
+        ('fr-bare', 'px-bare', 'TLS_1_0'), ('fr-old', 'px-old', 'TLS_1_1'), ('fr-modern', 'px-modern', 'TLS_1_2')]
+    assert pqc.logs_tls_fields({'logConfig': {'enable': True, 'optionalMode': 'INCLUDE_ALL_OPTIONAL'}}) and not pqc.logs_tls_fields({'logConfig': {'enable': True}})
+    assert not pqc.logs_tls_fields({'logConfig': {'enable': False, 'optionalMode': 'INCLUDE_ALL_OPTIONAL'}})
+    assert pqc.sample_candidates(by_kind([])) == []
+
+
+def test_read_sample_counts_one_page_of_the_endpoints_log_by_protocol():
+    logs = Logs({'fr-bare': {'entries': [entry('TLSv1.3', 0), entry('TLSv1.3', 0), entry('TLSv1.2', 1), entry('TLSv1', 2), entry('TLSv1.3', 3), entry(None, 4)]}})
+    sample = pqc.read_sample(logs, PROJECT, 'fr-bare', '2026-12-21T06:00:00Z')
+    assert sample == {'counts': {'TLS 1.3': 3, 'TLS 1.2': 1, 'TLS 1.0': 1, 'unknown': 1}, 'since': '2026-12-24 06:31 UTC'}
+    body, fields = logs.requests[0]
+    assert body == {'resourceNames': [f'projects/{PROJECT}'], 'orderBy': 'timestamp desc', 'pageSize': 1000,
+                    'filter': 'resource.type=("http_load_balancer" OR "http_external_regional_lb_rule") AND resource.labels.forwarding_rule_name="fr-bare" '
+                              'AND jsonPayload.tls.protocol:* AND timestamp>="2026-12-21T06:00:00Z"'}
+    assert fields == 'entries(timestamp,jsonPayload),nextPageToken'
+    assert pqc.read_sample(Logs({'fr-bare': {}}), PROJECT, 'fr-bare', '2026-12-21T06:00:00Z') == {'counts': {}, 'since': ''}
+    assert pqc.protocol_label('TLSv1.1') == 'TLS 1.1' and pqc.protocol_label('QUIC') == 'QUIC' and pqc.protocol_label(None) == 'unknown'
+    assert [pqc.percent(n, 1000) for n in (0, 1, 10, 15, 991, 996, 1000)] == ['0%', '<1%', '1%', '2%', '99%', '>99%', '100%']
+
+
+def test_share_sentence_says_what_the_sample_says():
+    assert pqc.share_sentence(None) == pqc.MEASURE
+    assert pqc.share_sentence({'skipped': True}) == 'Not sampled this scan: the scan samples the 100 most exposed endpoints that log the TLS fields.'
+    assert pqc.share_sentence({'error': '403 Forbidden'}) == 'The TLS 1.3 share could not be read this scan (403 Forbidden).'
+    assert pqc.share_sentence({'counts': {}, 'since': ''}) == 'No request logged with the TLS fields in the last 7 days — nothing to measure yet.'
+    assert pqc.share_sentence({'counts': {'TLS 1.3': 1000}, 'since': '2026-12-27 18:02 UTC'}) == (
+        'The 1,000 requests logged since 2026-12-27 18:02 UTC were all TLS 1.3 — no legacy client in the sample; the floor can be raised.')
+    assert pqc.share_sentence({'counts': {'TLS 1.3': 1}, 'since': '2026-12-27 18:02 UTC'}).startswith('The 1 request logged since 2026-12-27 18:02 UTC was TLS 1.3 —')
+    assert pqc.share_sentence({'counts': {'TLS 1.3': 186, 'TLS 1.2': 50}, 'since': '2026-12-28 06:31 UTC'}) == (
+        'The 236 requests logged since 2026-12-28 06:31 UTC: 79% TLS 1.3, 21% TLS 1.2 — legacy clients still appear; raise the floor only when they are gone.')
+    assert pqc.share_sentence({'counts': {'TLS 1.3': 996, 'TLS 1.2': 3, 'TLS 1.0': 1}, 'since': 's'}).startswith('The 1,000 requests logged since s: >99% TLS 1.3, <1% TLS 1.2, <1% TLS 1.0 —')
+    assert pqc.sample_clean({'counts': {'TLS 1.3': 5}}) and not pqc.sample_clean({'counts': {'TLS 1.3': 5, 'TLS 1.2': 1}}) and not pqc.sample_clean({'counts': {}}) and not pqc.sample_clean(None)
+    assert pqc.brief(RuntimeError('<HttpError 429 when requesting x returned "Quota exceeded">\nDetails: ...')) == '<HttpError 429 when requesting x returned "Quota exceeded">'
+    assert pqc.brief(RuntimeError('x' * 200)) == 'x' * 157 + '...' and pqc.brief(RuntimeError('')) == 'RuntimeError'
+    assert pqc.sampled_line({}) == '' and pqc.sampled_line({'a': {'counts': {}}, 'b': {'error': 'e'}}) == ' The TLS 1.3 share was read for 1 of 2 endpoints below the TLS 1.3 floor that log the TLS fields.'
+
+
+def test_tls_samples_reads_the_most_exposed_endpoints_up_to_the_cap_paced_and_marks_the_rest(monkeypatch):
+    monkeypatch.setattr(pqc, 'SAMPLED_ENDPOINTS', 2)
+    monkeypatch.setattr(pqc, 'SAMPLE_PACE', 0.05)
+    grouped = by_kind(SAMPLED_EDGE)
+    logs = Logs({'fr-bare': {'entries': [entry('TLSv1.3', 0), entry('TLSv1.2', 1)]}, 'fr-old': RuntimeError('<HttpError 429 when requesting entries returned "Quota exceeded">')})
+    samples = pqc.tls_samples(grouped, lambda: logs)
+    assert samples == {(PROJECT, 'global', 'fr-bare'): {'counts': {'TLS 1.3': 1, 'TLS 1.2': 1}, 'since': '2026-12-27 06:31 UTC'},
+                       (PROJECT, 'global', 'fr-old'): {'error': '<HttpError 429 when requesting entries returned "Quota exceeded">'},
+                       (PROJECT, 'global', 'fr-modern'): {'skipped': True}}  # beyond the cap: never read
+    assert len(logs.started) == 2 and logs.started[1] - logs.started[0] >= 0.045  # the two reads started SAMPLE_PACE apart
+
+    def no_client():
+        raise AssertionError('no client when there is nothing to read')
+    assert pqc.tls_samples(by_kind([]), no_client) == {}
+
+    def broken():
+        raise RuntimeError('no Logging client')
+    assert pqc.tls_samples(grouped, broken) == {(PROJECT, 'global', 'fr-bare'): {'error': 'no Logging client'}, (PROJECT, 'global', 'fr-old'): {'error': 'no Logging client'},
+                                                (PROJECT, 'global', 'fr-modern'): {'skipped': True}}
+
+
+def test_the_tls12_row_carries_the_measured_share_and_the_positive_line_counts_the_sampled(monkeypatch):
+    monkeypatch.setattr(pqc, 'SAMPLED_ENDPOINTS', 2)
+    grouped = by_kind(SAMPLED_EDGE)
+    samples = {(PROJECT, 'global', 'fr-bare'): {'counts': {'TLS 1.3': 186, 'TLS 1.2': 50}, 'since': '2026-12-28 06:31 UTC'},
+               (PROJECT, 'global', 'fr-old'): {'counts': {'TLS 1.3': 20}, 'since': '2026-12-28 06:41 UTC'}, (PROJECT, 'global', 'fr-modern'): {'skipped': True}}
+    rows = {r['Resource']: r for r in pqc.key_exchange_rows(grouped, samples)}
+    assert rows['fr-bare → px-bare']['Detail'].endswith('gets a classical one. The 236 requests logged since 2026-12-28 06:31 UTC: 79% TLS 1.3, 21% TLS 1.2 — legacy clients still appear; '
+                                                        'raise the floor only when they are gone.')
+    assert rows['fr-bare → px-bare']['Fix'].endswith('# once the logged TLS 1.3 share says the legacy clients are gone')
+    assert rows['fr-old → px-old']['Detail'].endswith('The 20 requests logged since 2026-12-28 06:41 UTC were all TLS 1.3 — no legacy client in the sample; the floor can be raised.')
+    assert rows['fr-old → px-old']['Fix'].endswith(f'gcloud compute target-https-proxies update px-old --ssl-policy=tls13-pq --global --project={PROJECT}  # the sampled requests were all TLS 1.3')
+    assert rows['fr-modern → px-modern']['Detail'].endswith('Not sampled this scan: the scan samples the 2 most exposed endpoints that log the TLS fields.')
+    assert rows['fr-quiet → px-quiet']['Detail'].endswith(pqc.MEASURE)  # no service of its map logs the fields: today's text, and the bes-plain row
+    assert rows['bes-plain']['Issue'] == 'TLS fields not logged.' and 'bes-custom' not in rows
+    assert {r['_status'] for name, r in rows.items() if name.startswith('fr-') and name != 'fr-deferred → px-deferred'} == {IR}
+    assert rows['external edge']['Detail'].endswith('negotiate it by default. The TLS 1.3 share was read for 2 of 3 endpoints below the TLS 1.3 floor that log the TLS fields '
+                                                   '(the scan samples the 2 most exposed).')
+    unsampled = {r['Resource']: r for r in pqc.key_exchange_rows(grouped)}  # no samples at all (a unit test, a failed client): every row asks for the measurement
+    assert all(unsampled[name]['Detail'].endswith(pqc.MEASURE) for name in ('fr-bare → px-bare', 'fr-old → px-old', 'fr-modern → px-modern', 'fr-quiet → px-quiet'))
+    assert unsampled['external edge']['Detail'].endswith('negotiate it by default.')
+
+
+def test_check_post_quantum_reads_the_share_through_the_logging_client(gcp, monkeypatch):
+    inventory = Inventory([forwarding('fr-bare', 'targetHttpsProxies', 'px-bare'), https_proxy('px-bare'), url_map('edge-map', 'bes-custom'),
+                           backend('bes-custom', optional='CUSTOM', fields=('tls.protocol', 'tls.cipher'))])
+    monkeypatch.setattr(pqc.gcp, 'asset_client', lambda credentials=None: inventory)
+    gcp.discovery.apis['logging'] = Logs({'fr-bare': {'entries': [entry('TLSv1.3', 0)] * 9 + [entry('TLSv1.2', 2)]}})
+    sink = Sink()
+    pqc.check_post_quantum('project', PROJECT, JOB, sink=sink)
+    finding = sink.by_check()['Post-Quantum Key Exchange']['Finding']
+    assert [(r['Resource'], r['Issue']) for r in finding] == [('fr-bare → px-bare', 'TLS 1.2 still accepted at the edge.'), ('external edge', 'Hybrid key exchange already on.')]
+    assert finding[0]['Detail'].endswith('The 10 requests logged since 2026-12-26 06:31 UTC: 90% TLS 1.3, 10% TLS 1.2 — legacy clients still appear; raise the floor only when they are gone.')
+    assert finding[1]['Detail'].endswith('The TLS 1.3 share was read for 1 of 1 endpoint below the TLS 1.3 floor that log the TLS fields.')
+    assert gcp.discovery.calls == [('logging', 'v2')]
 
 
 def test_classical_encryption_keys_are_the_harvest_case_and_post_quantum_ones_are_not_rows():
