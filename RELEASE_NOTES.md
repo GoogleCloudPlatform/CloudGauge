@@ -8,8 +8,72 @@ the test suite running inside the image, a zero-traffic canary revision scanned
 against a real organization, promotion, and a production scan compared fact for
 fact with the previous version's report.
 
-Versions are the image tags (`v5` … `v20.4.1`); the commit is the one that shipped. From v20 the
+Versions are the image tags (`v5` … `v20.5.0`); the commit is the one that shipped. From v20 the
 versions are also git tags, and a tag publishes the GitHub Release (docs/development.md › Cut a release).
+
+## v20.5.0 — GKE health, backup and support
+
+The roadmap's GKE slot: what GKE itself reports about a cluster, whether the cluster has a restore point, when its
+version leaves support, and which workloads an upgrade may drain all at once. Two new records in Reliability &
+Resilience and two existing ones enriched, every fact read from the inventory and the cluster's own certificate —
+**no new role, API or variable**; the optional `gkebackup.googleapis.com` API the roadmap allowed turned out not to be
+needed, because Backup for GKE's plans and backups are Cloud Asset Inventory resources. Decision record: **ADR-067**.
+
+### New: GKE Cluster Health
+
+Written from the cluster listing *GKE Upgrade Readiness* already makes and refreshes — no further call. A cluster
+or node pool GKE reports as **DEGRADED, ERROR or RUNNING_WITH_ERROR** (Action Required, with GKE's own
+`statusMessage`) or in a transient state (Informational); every **`StatusCondition`** with its message and the
+remedy its code calls for — the Kubernetes Engine service agent deleted, the Cloud KMS key unusable or the CA
+expiring are Action Required, a stockout, a quota or an operator's note Investigation; the **control-plane CA's
+expiry**, read from the cluster's own certificate (`masterAuth.clusterCaCertificate`): expired or within 90 days
+Action Required, within a year Investigation, the fix the two-step credential rotation with every client fetching
+new credentials in between. Clusters created since 2024 carry 30-year CAs; the rule is for the older ones with
+5-year CAs, whose expiry is otherwise the first an operator hears of it. No certificate, no row.
+
+### New: GKE Backup Coverage
+
+One inventory read of `gkebackup.googleapis.com/BackupPlan` and `Backup` under the scope, joined to the same
+clusters. A cluster **without the Backup for GKE agent** (Informational — the prerequisite, with the one-line
+enable); a cluster with the agent and **no active plan** (Investigation: a stateless cluster may not need one, the
+tool cannot know; the fix a daily plan over every namespace); a plan **without a schedule**, manual backups only
+(Investigation); a scheduled plan whose **last backup failed**, with its reason, or with **no successful backup in
+seven days** (Action Required); Backup for GKE's own **RPO rating** when it is at risk, its reason verbatim, and a
+**retention under a week** (Informational); a plan for a cluster the scan does not see (Informational). A plan names
+its cluster by project ID or number; both are matched.
+
+### GKE Supported Versions: the end-of-support date beside each running minor
+
+The check said "offered or not"; now it also says when. Every flagged row ends with the minor's dates and a cluster
+whose control plane is not flagged gets one Informational **Support calendar** row — *"standard support ends
+2027-01-25, extended support ends 2027-11-25 (schedule of 2026-12-30)"*, past tense once a date has passed — from a
+**bundled, dated copy of the official release schedule** (`assets/gke_release_schedule.json`, written by
+`tools/gke_schedule.py`). The dates are Google's best-effort predictions (a month, a quarter or TBD further out) and
+**never drive a status**; a minor the copy does not know gets no calendar; the suite refuses a copy older than 120
+days, so refreshing it is part of cutting a release (docs/development.md). No API carries these dates, and the
+third-party mirrors contradict the official page by months.
+
+### GKE Upgrade Readiness: the workloads no budget covers
+
+The budget listing now carries the workloads too (`apps.k8s.io/Deployment`, `StatefulSet` — the same call), and a
+cluster with **multi-replica workloads no PodDisruptionBudget in their namespace selects** gets one Investigation
+row naming up to ten of them and counting the rest: a node upgrade or a scale-down may evict every replica of each
+at once. Single-replica workloads are not judged (a budget on one replica blocks the upgrade instead); the system
+namespaces are Google's.
+
+### Changed
+
+- Two new check names, *GKE Cluster Health* and *GKE Backup Coverage* (Reliability & Resilience); README and
+  docs/stability.md updated. *GKE Supported Versions* can be Informational (the calendar) where it was Compliant;
+  *GKE Upgrade Readiness* carries one more row kind per cluster. Columns unchanged everywhere.
+- The scope shard makes one more inventory read (the plans and backups) and its budget listing reads two more
+  Kubernetes types; the check-function count is unchanged (`check_seconds` 43, the plan 78 / 75).
+- One new data asset in the image (`assets/gke_release_schedule.json`) and one maintainer tool
+  (`tools/gke_schedule.py`, `--check` to compare without writing).
+- Synthetic provider: `GkeHealth` per cluster — state, condition, CA life (a generated certificate), backup posture,
+  workloads — drawn last, so earlier fixtures stand.
+- **ADR-067** — GKE health, backup coverage and support dates are read from the inventory and the cluster's own
+  certificate; a bundled calendar is dated and never drives a status.
 
 ## v20.4.1 — The sampled reads build their client per read
 
