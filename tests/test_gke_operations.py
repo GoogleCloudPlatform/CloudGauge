@@ -72,6 +72,16 @@ def pdb_asset(namespace, name, spec, status=None, project='p1', cluster='cluster
                            resource=SimpleNamespace(data=data))
 
 
+def workload_asset(namespace, name, replicas, labels, kind='Deployment', project='p1', cluster='cluster-stark', location='asia-south1'):
+    """A Deployment or StatefulSet as the inventory indexes it (2026-12-30): spec.replicas (a Struct float), the selector, the pod template's labels."""
+    plural = 'deployments' if kind == 'Deployment' else 'statefulsets'
+    data = {'apiVersion': 'apps/v1', 'kind': kind, 'metadata': {'name': name, 'namespace': namespace},
+            'spec': {'replicas': float(replicas), 'selector': {'matchLabels': dict(labels)}, 'template': {'metadata': {'labels': dict(labels)}}},
+            'status': {'replicas': float(replicas), 'readyReplicas': float(replicas), 'availableReplicas': float(replicas)}}
+    return SimpleNamespace(name=f'//container.googleapis.com/projects/{project}/locations/{location}/clusters/{cluster}/k8s/namespaces/{namespace}/apps/{plural}/{name}',
+                           resource=SimpleNamespace(data=data))
+
+
 # --- the cluster facts ---------------------------------------------------------------------------------------------
 
 def test_parse_time_reads_gke_timestamps():
@@ -257,6 +267,44 @@ def test_cluster_health_rows_states_conditions_the_ca_and_an_alpha_cluster():
     assert ops.HEALTH_ALL_CLEAR.startswith('Every cluster and node pool under the scope is RUNNING') and ops.CLUSTER_HEALTH_CHECK in ops.GKE_OPERATIONS_CHECKS
 
 
+# --- workloads without a budget (v20.5) -----------------------------------------------------------------------------
+
+def test_workload_facts_and_selectors():
+    fact = ops.workload_facts(workload_asset('payments', 'api', 3, {'app': 'api', 'tier': 'web'}, kind='StatefulSet'))
+    assert (fact['project_id'], fact['location'], fact['cluster'], fact['namespace'], fact['kind'], fact['name'], fact['replicas']) == ('p1', 'asia-south1', 'cluster-stark', 'payments', 'StatefulSet', 'api', 3)
+    assert fact['labels'] == {'app': 'api', 'tier': 'web'} and ops.workload_facts(pdb_asset('payments', 'api-pdb', {'maxUnavailable': 1})) is None
+    assert ops.is_pdb_asset(pdb_asset('x', 'y', {})) and not ops.is_pdb_asset(workload_asset('x', 'y', 2, {}))
+    labels = {'app': 'api', 'tier': 'web'}
+    assert ops.selector_matches({'matchLabels': {'app': 'api'}}, labels) and not ops.selector_matches({'matchLabels': {'app': 'worker'}}, labels)
+    assert not ops.selector_matches({}, labels) and not ops.selector_matches(None, labels)  # an empty selector names no pods
+    assert ops.selector_matches({'matchExpressions': [{'key': 'app', 'operator': 'In', 'values': ['api', 'web']}]}, labels)
+    assert not ops.selector_matches({'matchExpressions': [{'key': 'app', 'operator': 'NotIn', 'values': ['api']}]}, labels)
+    assert ops.selector_matches({'matchExpressions': [{'key': 'tier', 'operator': 'Exists'}]}, labels) and not ops.selector_matches({'matchExpressions': [{'key': 'tier', 'operator': 'DoesNotExist'}]}, labels)
+    assert not ops.selector_matches({'matchLabels': {'app': 'api'}, 'matchExpressions': [{'key': 'zone', 'operator': 'Exists'}]}, labels)  # both must hold
+
+
+def test_workload_budget_rows_name_the_uncovered_multi_replica_workloads_per_cluster():
+    assets = [pdb_asset('payments', 'api-pdb', {'maxUnavailable': 1, 'selector': {'matchLabels': {'app': 'api'}}}),
+              workload_asset('payments', 'api', 3, {'app': 'api'}),  # covered
+              workload_asset('payments', 'worker', 2, {'app': 'worker'}),  # not covered
+              workload_asset('payments', 'cron', 1, {'app': 'cron'}),  # one replica: not judged
+              workload_asset('kube-system', 'kube-dns', 2, {'k8s-app': 'kube-dns'}),  # Google's namespace
+              workload_asset('search', 'index', 2, {'app': 'index'}, kind='StatefulSet'),  # another namespace, no budget at all
+              workload_asset('web', 'front', 4, {'app': 'front'}, cluster='other', location='europe-west1'),
+              pdb_asset('search', 'wide', {'minAvailable': 1, 'selector': {'matchExpressions': [{'key': 'app', 'operator': 'In', 'values': ['index']}]}}, cluster='other')]  # another cluster's budget
+    rows = ops.workload_budget_rows(assets)
+    assert [(r['Cluster'], r['Location'], r['Node Pool'], r['Issue'], r['_status']) for r in rows] == [
+        ('cluster-stark', 'asia-south1', '(workloads)', 'No PodDisruptionBudget on 2 multi-replica workloads.', IR),
+        ('other', 'europe-west1', '(workloads)', 'No PodDisruptionBudget on 1 multi-replica workload.', IR)]
+    assert rows[0]['Detail'] == 'payments/worker (Deployment, 2 replicas), search/index (StatefulSet, 2 replicas): a node upgrade or a scale-down may evict every replica of each at once.'
+    assert rows[0]['Fix'] == 'kubectl -n payments create pdb worker-pdb --selector=app=worker --min-available=1  # one budget per workload, with its own selector'
+    many = [workload_asset('shop', f'svc-{i:02d}', 2, {'app': f'svc-{i:02d}'}) for i in range(13)]
+    row = ops.workload_budget_rows(many)[0]
+    assert row['Issue'] == 'No PodDisruptionBudget on 13 multi-replica workloads.' and row['Detail'].count('shop/svc-') == 10 and ' and 3 more: ' in row['Detail']
+    assert ops.workload_budget_rows([workload_asset('payments', 'api', 3, {'app': 'api'}), pdb_asset('payments', 'api-pdb', {'maxUnavailable': 1, 'selector': {'matchLabels': {'app': 'api'}}})]) == []
+    assert ops.workload_budget_rows([]) == [] and ops.BUDGET_LISTING == ['policy.k8s.io/PodDisruptionBudget', 'apps.k8s.io/Deployment', 'apps.k8s.io/StatefulSet']
+
+
 def test_observability_issues():
     assert [(s, st) for s, _, _, st in ops.observability_issues(production_cluster())] == [('Control-plane metrics', IR)]
     assert ops.observability_issues(ready_cluster()) == []
@@ -318,19 +366,21 @@ def test_the_check_writes_both_records_from_two_listings(gcp, monkeypatch):
             listings.append((request['parent'], tuple(request['asset_types'])))
             if request['asset_types'] == ['container.googleapis.com/Cluster']:
                 return [cluster_asset(production_cluster()), cluster_asset(ready_cluster(name='ready', status='STOPPING'))]
-            if request['asset_types'] == ['policy.k8s.io/PodDisruptionBudget']:
-                return [pdb_asset('payments', 'api-pdb', {'maxUnavailable': 0}, {'disruptionsAllowed': 0, 'expectedPods': 2}),
-                        pdb_asset('kube-system', 'kube-dns-pdb', {'maxUnavailable': 0})]
+            if request['asset_types'] == ops.BUDGET_LISTING:  # v20.5: the budgets and the workloads in one listing
+                return [pdb_asset('payments', 'api-pdb', {'maxUnavailable': 0, 'selector': {'matchLabels': {'app': 'api'}}}, {'disruptionsAllowed': 0, 'expectedPods': 2}),
+                        pdb_asset('kube-system', 'kube-dns-pdb', {'maxUnavailable': 0}), workload_asset('payments', 'api', 2, {'app': 'api'}),  # covered by api-pdb
+                        workload_asset('payments', 'worker', 2, {'app': 'worker'})]  # no budget
             return []  # v20.5: the plans and backups (none here: the production cluster has no agent)
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Assets())
     sink = Sink()
     ops.check_gke_operations('organization', '987654321', JOB, sink=sink, now=NOW)
-    assert listings == [('organizations/987654321', ('container.googleapis.com/Cluster',)), ('organizations/987654321', ('policy.k8s.io/PodDisruptionBudget',)),
-                        ('organizations/987654321', ('gkebackup.googleapis.com/BackupPlan', 'gkebackup.googleapis.com/Backup'))]  # v20.5: the plans and backups (the fake has no search index)
+    assert listings == [('organizations/987654321', ('container.googleapis.com/Cluster',)), ('organizations/987654321', tuple(ops.BUDGET_LISTING)),
+                        ('organizations/987654321', ('gkebackup.googleapis.com/BackupPlan', 'gkebackup.googleapis.com/Backup'))]  # v20.5: the workloads in the budget listing; the plans and backups (the fake has no search index)
     records = sink.by_check()
     readiness = records['GKE Upgrade Readiness']
     assert readiness['Status'] == AR and [(r['Cluster'], r['Issue'][:23]) for r in readiness['Finding']] == [
-        ('cluster-stark', 'No maintenance window.'), ('cluster-stark', 'Upgrade notifications o'), ('cluster-stark', 'PodDisruptionBudget can')]
+        ('cluster-stark', 'No maintenance window.'), ('cluster-stark', 'Upgrade notifications o'), ('cluster-stark', 'PodDisruptionBudget can'), ('cluster-stark', 'No PodDisruptionBudget ')]
+    assert readiness['Finding'][3]['Detail'].startswith('payments/worker (Deployment, 2 replicas): a node upgrade')  # v20.5: api is covered, worker is not
     assert all('_status' not in r for r in readiness['Finding']) and 'Fix' in readiness['Finding'][2]
     observability = records['GKE Observability']
     assert observability['Status'] == IR and [(r['Signal'], r['State'][:3]) for r in observability['Finding']] == [('Control-plane metrics', 'off')]
@@ -382,14 +432,14 @@ def test_the_check_without_clusters_and_with_a_failed_budget_listing(gcp, monkey
 
     class Flaky:
         def list_assets(self, request):
-            if request['asset_types'] == ['policy.k8s.io/PodDisruptionBudget']:
+            if request['asset_types'] == ops.BUDGET_LISTING:
                 raise RuntimeError('403 the inventory may not be read')
             return [cluster_asset(ready_cluster())] if request['asset_types'] == ['container.googleapis.com/Cluster'] else []
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Flaky())
     sink = Sink()
     ops.check_gke_operations('folder', '42', JOB, sink=sink, now=NOW)
     assert sink.by_check()['GKE Upgrade Readiness']['Status'] == C  # the cluster rows stand
-    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [('folders/42', 'GKE Upgrade Readiness (PodDisruptionBudgets (the drain rule could not be applied))')]
+    assert [(r['Project'], r['Skipped check']) for r in sink.not_checked()] == [('folders/42', 'GKE Upgrade Readiness (PodDisruptionBudgets and workloads (the drain and budget rules could not be applied))')]
 
     class Down:
         def list_assets(self, request):

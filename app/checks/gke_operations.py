@@ -15,8 +15,12 @@ judges with pure functions:
   maintenance exclusions (the calendar, Informational), upgrade notifications
   off or without security bulletins, node pools that lose capacity during an
   upgrade (``maxUnavailable`` ≥ 1), node pools two minors behind their control
-  plane, and PodDisruptionBudgets that can never be satisfied (Action Required)
-  or allow no disruption right now (Investigation).
+  plane, PodDisruptionBudgets that can never be satisfied (Action Required)
+  or allow no disruption right now (Investigation), and (v20.5) the
+  multi-replica Deployments and StatefulSets no budget covers — one row per
+  cluster naming up to ten of them (Investigation): a node upgrade may evict
+  every replica of each at once. Single-replica workloads are not judged (a
+  budget on one replica blocks the upgrade instead).
 - **GKE Observability** (Operations): system metrics off (Action Required),
   control-plane metrics off, Managed Service for Prometheus off, NodeLocal
   DNSCache off on Standard clusters.
@@ -60,6 +64,9 @@ OBSERVABILITY_CHECK = "GKE Observability"
 CLUSTER_HEALTH_CHECK = "GKE Cluster Health"  # v20.5
 GKE_OPERATIONS_CHECKS = (UPGRADE_READINESS_CHECK, OBSERVABILITY_CHECK, CLUSTER_HEALTH_CHECK, BACKUP_COVERAGE_CHECK)  # v20.5: health and backup coverage from the same facts
 PDB_ASSET = "policy.k8s.io/PodDisruptionBudget"
+WORKLOAD_ASSETS = ("apps.k8s.io/Deployment", "apps.k8s.io/StatefulSet")  # v20.5: the workloads a budget should cover
+BUDGET_LISTING = [PDB_ASSET, *WORKLOAD_ASSETS]  # one listing under the scope: the budgets and the workloads
+MAX_NAMED_WORKLOADS = 10  # a cluster's row names this many uncovered workloads and counts the rest
 
 ACTION_REQUIRED, INVESTIGATION, INFORMATIONAL, COMPLIANT = "Action Required", "Investigation Recommended", "Informational", "Compliant"
 STATUS_RANK = {ACTION_REQUIRED: 3, INVESTIGATION: 2, INFORMATIONAL: 1}
@@ -74,7 +81,7 @@ CONTROL_PLANE_METRICS = ("APISERVER", "SCHEDULER", "CONTROLLER_MANAGER")
 GCLOUD_COMPONENT = {"SYSTEM_COMPONENTS": "SYSTEM", "APISERVER": "API_SERVER"}
 SYSTEM_NAMESPACE_PREFIXES = ("kube-", "gke-", "gmp-", "config-management-")
 UPGRADE_ALL_CLEAR = ("Every cluster has a maintenance window and upgrade notifications, every node pool upgrades without losing capacity, "
-                     "and no PodDisruptionBudget blocks a drain.")
+                     "no PodDisruptionBudget blocks a drain, and every multi-replica workload has one.")
 OBSERVABILITY_ALL_CLEAR = ("Every cluster sends system and control-plane metrics to Cloud Monitoring and runs Managed Service for Prometheus; "
                            "every Standard cluster runs NodeLocal DNSCache.")
 EXAMPLE_WINDOW = "--maintenance-window-start=2026-01-03T18:00:00Z --maintenance-window-end=2026-01-03T22:00:00Z --maintenance-window-recurrence='FREQ=WEEKLY;BYDAY=SA,SU'"
@@ -363,6 +370,88 @@ def cluster_health_rows(fact, now):
     return rows
 
 
+# --- workloads without a budget (v20.5) -----------------------------------------------------------------------------
+
+def is_pdb_asset(asset):
+    return "/policy/poddisruptionbudgets/" in str(getattr(asset, "name", "") or "")
+
+
+def workload_facts(asset):
+    """``{project_id, location, cluster, namespace, kind, name, replicas, labels}`` of a Deployment or StatefulSet asset, ``None`` for anything else."""
+    name = str(getattr(asset, "name", "") or "")
+    kind = "Deployment" if "/apps/deployments/" in name else "StatefulSet" if "/apps/statefulsets/" in name else None
+    if kind is None:
+        return None
+    parts = name.split("/")
+
+    def after(key):
+        return parts[parts.index(key) + 1] if key in parts and parts.index(key) + 1 < len(parts) else ""
+    data = getattr(getattr(asset, "resource", None), "data", None) or {}
+    spec = data.get("spec") or {}
+    template = ((spec.get("template") or {}).get("metadata") or {}).get("labels") or {}
+    return {"project_id": after("projects"), "location": after("locations") or after("zones"), "cluster": after("clusters"),
+            "namespace": after("namespaces") or ((data.get("metadata") or {}).get("namespace") or ""), "kind": kind, "name": parts[-1] if parts else "",
+            "replicas": _as_int(spec.get("replicas")) if spec.get("replicas") is not None else 1, "labels": {str(k): str(v) for k, v in template.items()}}
+
+
+def selector_matches(selector, labels):
+    """Whether a Kubernetes label selector (``matchLabels`` and ``matchExpressions``) selects pods carrying ``labels``; an empty selector selects nothing (a budget must name its pods)."""
+    selector = selector or {}
+    match_labels, expressions = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
+    if not match_labels and not expressions:
+        return False
+    if any(labels.get(str(key)) != str(value) for key, value in match_labels.items()):
+        return False
+    for expression in expressions:
+        key, operator, values = str(expression.get("key") or ""), str(expression.get("operator") or "").upper(), {str(v) for v in expression.get("values") or []}
+        present = key in labels
+        if (operator == "IN" and not (present and labels[key] in values)) or (operator == "NOTIN" and present and labels[key] in values) \
+                or (operator == "EXISTS" and not present) or (operator == "DOESNOTEXIST" and present):
+            return False
+    return True
+
+
+def uncovered_workloads(assets):
+    """``{(project_id, location, cluster): [workload]}`` — the multi-replica Deployments and StatefulSets outside the system namespaces with no
+    PodDisruptionBudget in their namespace selecting their pods."""
+    budgets, workloads = {}, []
+    for asset in assets:
+        if is_pdb_asset(asset):
+            fact = pdb_facts(asset)
+            budgets.setdefault((fact["project_id"], fact["location"], fact["cluster"], fact["namespace"]), []).append(fact["spec"].get("selector") or {})
+        else:
+            fact = workload_facts(asset)
+            if fact is not None:
+                workloads.append(fact)
+    found = {}
+    for workload in workloads:
+        if is_system_namespace(workload["namespace"]) or (workload["replicas"] or 0) < 2:
+            continue
+        selectors = budgets.get((workload["project_id"], workload["location"], workload["cluster"], workload["namespace"]), [])
+        if any(selector_matches(selector, workload["labels"]) for selector in selectors):
+            continue
+        found.setdefault((workload["project_id"], workload["location"], workload["cluster"]), []).append(workload)
+    return found
+
+
+def workload_budget_rows(assets):
+    """One *GKE Upgrade Readiness* row per cluster with multi-replica workloads no budget covers (Investigation), naming up to
+    ``MAX_NAMED_WORKLOADS`` of them — the same seven columns as the other rows, the workloads in ``Node Pool`` as ``(workloads)``."""
+    rows = []
+    for (project_id, location, cluster), workloads in sorted(uncovered_workloads(assets).items()):
+        workloads.sort(key=lambda w: (w["namespace"], w["name"]))
+        named = ", ".join(f"{w['namespace']}/{w['name']} ({w['kind']}, {w['replicas']} replicas)" for w in workloads[:MAX_NAMED_WORKLOADS])
+        more = f" and {len(workloads) - MAX_NAMED_WORKLOADS} more" if len(workloads) > MAX_NAMED_WORKLOADS else ""
+        first = workloads[0]
+        selector = ",".join(f"{k}={v}" for k, v in sorted(first["labels"].items())[:2]) or "app=<label>"
+        rows.append({"Project": project_id, "Cluster": cluster, "Location": location, "Node Pool": "(workloads)",
+                     "Issue": f"No PodDisruptionBudget on {len(workloads)} multi-replica workload{'s' if len(workloads) != 1 else ''}.",
+                     "Detail": f"{named}{more}: a node upgrade or a scale-down may evict every replica of each at once.",
+                     "Fix": f"kubectl -n {first['namespace']} create pdb {first['name']}-pdb --selector={selector} --min-available=1  # one budget per workload, with its own selector",
+                     "_status": INVESTIGATION})
+    return rows
+
+
 # --- observability -----------------------------------------------------------------------------------------------
 
 def monitoring_components(cluster):
@@ -464,10 +553,11 @@ def check_gke_operations(scope, scope_id, job_id, *, sink, now=None):
     rows = [row for fact in facts for row in upgrade_readiness_rows(fact, now)]
     if facts:  # no cluster, no budget to read
         try:
-            request = {"parent": parent, "asset_types": [PDB_ASSET], "content_type": asset_v1.ContentType.RESOURCE}
-            rows += pdb_rows(list(asset_client.list_assets(request=request)))
+            request = {"parent": parent, "asset_types": BUDGET_LISTING, "content_type": asset_v1.ContentType.RESOURCE}
+            budget_assets = list(asset_client.list_assets(request=request))
+            rows += pdb_rows([asset for asset in budget_assets if is_pdb_asset(asset)]) + workload_budget_rows(budget_assets)  # v20.5: the workloads too
         except Exception as e:
-            skipped.add(parent, e, detail="PodDisruptionBudgets (the drain rule could not be applied)")
+            skipped.add(parent, e, detail="PodDisruptionBudgets and workloads (the drain and budget rules could not be applied)")
     write_rows(sink, job_id, UPGRADE_READINESS_CHECK, rows, UPGRADE_ALL_CLEAR)
     skipped.write(sink, job_id)
     write_rows(sink, job_id, OBSERVABILITY_CHECK, [row for fact in facts for row in observability_rows(fact)], OBSERVABILITY_ALL_CLEAR)

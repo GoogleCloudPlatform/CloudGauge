@@ -1485,6 +1485,8 @@ class SyntheticGcp:
                 found += self._sink_assets(profile)
             if "policy.k8s.io/PodDisruptionBudget" in asset_types:
                 found += [a for c in profile.gke_clusters for a in self._pdb_assets(profile, c)]
+            if "apps.k8s.io/Deployment" in asset_types or "apps.k8s.io/StatefulSet" in asset_types:  # v20.5: the workloads a budget should cover
+                found += [a for c in profile.gke_clusters for a in self._workload_assets(profile, c, asset_types)]
             found += self._edge_assets(profile, asset_types)
             found += self._governance_assets(profile, asset_types)
             found += self._posture_assets(profile, asset_types)
@@ -1514,6 +1516,8 @@ class SyntheticGcp:
                 found += self._sink_assets(profile)
             if "policy.k8s.io/PodDisruptionBudget" in asset_types:
                 found += [a for c in profile.gke_clusters for a in self._pdb_assets(profile, c)]
+            if "apps.k8s.io/Deployment" in asset_types or "apps.k8s.io/StatefulSet" in asset_types:  # v20.5: the workloads a budget should cover
+                found += [a for c in profile.gke_clusters for a in self._workload_assets(profile, c, asset_types)]
             found += self._edge_assets(profile, asset_types)
             found += self._governance_assets(profile, asset_types)
             found += self._posture_assets(profile, asset_types)
@@ -2215,6 +2219,33 @@ class SyntheticGcp:
                 resource=SimpleNamespace(data={"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": name, "namespace": namespace},
                                                "spec": {**spec, "selector": {"matchLabels": {"app": name.rsplit("-", 1)[0]}}}, "status": status},
                                          parent=f"//cloudresourcemanager.googleapis.com/projects/{profile.project_number}")))
+        return assets
+
+    @staticmethod
+    def _workload_assets(profile, cluster, asset_types):
+        """v20.5: the cluster's Deployments and StatefulSets as the inventory indexes them (``GkeHealth.workloads``), with the one budget that covers
+        shop/api when the budget type is asked for too."""
+        health = profile.gke_health.get(cluster.name)
+        kind = health.workloads if health else "none"
+        if kind == "none":
+            return []
+        base = f"//container.googleapis.com/projects/{profile.project_id}/locations/{cluster.location}/clusters/{cluster.name}/k8s/namespaces"
+        parent = f"//cloudresourcemanager.googleapis.com/projects/{profile.project_number}"
+        workloads = [("shop", "api", "Deployment", 3)] + ([("shop", "worker", "Deployment", 2), ("search", "index", "StatefulSet", 2), ("shop", "cron", "Deployment", 1)] if kind == "mixed" else [])
+        assets = []
+        for namespace, name, kind_, replicas in workloads:
+            if f"apps.k8s.io/{kind_}" not in asset_types:
+                continue
+            plural = "deployments" if kind_ == "Deployment" else "statefulsets"
+            assets.append(SimpleNamespace(name=f"{base}/{namespace}/apps/{plural}/{name}", resource=SimpleNamespace(parent=parent, data={
+                "apiVersion": "apps/v1", "kind": kind_, "metadata": {"name": name, "namespace": namespace},
+                "spec": {"replicas": float(replicas), "selector": {"matchLabels": {"app": name}}, "template": {"metadata": {"labels": {"app": name}}}},
+                "status": {"replicas": float(replicas), "readyReplicas": float(replicas), "availableReplicas": float(replicas)}})))
+        if "policy.k8s.io/PodDisruptionBudget" in asset_types:
+            assets.append(SimpleNamespace(name=f"{base}/shop/policy/poddisruptionbudgets/api-pdb", resource=SimpleNamespace(parent=parent, data={
+                "apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": {"name": "api-pdb", "namespace": "shop"},
+                "spec": {"maxUnavailable": 1.0, "selector": {"matchLabels": {"app": "api"}}},
+                "status": {"disruptionsAllowed": 1.0, "currentHealthy": 3.0, "desiredHealthy": 2.0, "expectedPods": 3.0}})))
         return assets
 
     def _cluster_asset(self, profile, cluster):
