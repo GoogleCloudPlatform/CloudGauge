@@ -20,7 +20,10 @@ longer in its list is Action Required, the oldest minor in the list is
 Investigation Recommended, and every row carries the ``gcloud`` upgrade to the
 right target.
 """
+import importlib.util
 import json
+import pathlib
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import httplib2
@@ -49,6 +52,22 @@ VERSIONS = ['1.33.4-gke.1289000', '1.33.1-gke.1035000', '1.32.4-gke.1289000', '1
 CHANNEL_VERSIONS = VERSIONS[:6]  # the REGULAR channel no longer offers 1.30
 SERVER_CONFIG = {'defaultClusterVersion': '1.32.4-gke.1289000', 'validMasterVersions': VERSIONS, 'validNodeVersions': VERSIONS,
                  'channels': [{'channel': 'REGULAR', 'defaultVersion': '1.32.4-gke.1289000', 'validVersions': CHANNEL_VERSIONS}]}
+
+
+NO_SCHEDULE = {'as_of': '', 'minors': {}}
+SCHEDULE = {'as_of': '2026-12-30', 'minors': {  # the shape of assets/gke_release_schedule.json, pinned so the tests outlive its refreshes
+    '1.30': {'regular_available': '2024-06-04', 'end_of_standard_support': '2025-09-16', 'end_of_extended_support': '2026-06-04'},
+    '1.31': {'regular_available': '2024-10-22', 'end_of_standard_support': '2026-01-16', 'end_of_extended_support': '2026-10-22'},
+    '1.32': {'regular_available': '2025-02-11', 'end_of_standard_support': '2026-04-27', 'end_of_extended_support': '2027-02-11'},
+    '1.38': {'regular_available': '2027-01', 'end_of_standard_support': '2028-Q1', 'end_of_extended_support': '2029-Q1'}}}
+TODAY = date(2026, 12, 30)
+LOAD_SCHEDULE = gke_versions.load_schedule  # the real loader, kept before the autouse fixture replaces it
+
+
+@pytest.fixture(autouse=True)
+def no_bundled_schedule(monkeypatch):
+    """The check tests judge versions, not the calendar: the bundled schedule is out unless a test puts one in (v20.5)."""
+    monkeypatch.setattr(gke_versions, 'load_schedule', lambda path=None: NO_SCHEDULE)
 
 
 def cluster(name='prod', location='us-central1', master='1.32.4-gke.1289000', pools=(), channel=None):
@@ -325,3 +344,71 @@ def test_the_check_is_registered_in_the_plan_after_service_health(gcp):
     assert names.index(CHECK_NAME) == names.index(registry.SERVICE_HEALTH_CHECK) + 1
     assert CATEGORY_MAP[CHECK_NAME] == 'Reliability & Resilience' and CHECK_NAME not in registry.SCOPE_LEVEL_CHECKS
     assert gke_versions.CONTAINER_API == 'container.googleapis.com'
+
+
+# --- v20.5: the support calendar -------------------------------------------------------------------
+
+def test_support_calendar_phrases_the_bundled_dates_and_invents_none():
+    assert gke_versions.support_calendar('1.32', SCHEDULE, TODAY) == 'standard support ended 2026-04-27, extended support ends 2027-02-11 (schedule of 2026-12-30)'
+    assert gke_versions.support_calendar('1.30', SCHEDULE, TODAY) == 'standard support ended 2025-09-16, extended support ended 2026-06-04 (schedule of 2026-12-30)'
+    assert gke_versions.support_calendar('1.38', SCHEDULE, TODAY) == 'standard support ends 2028-Q1, extended support ends 2029-Q1 (schedule of 2026-12-30)'  # a quarter is never "ended"
+    assert gke_versions.support_calendar('1.29', SCHEDULE, TODAY) == '' and gke_versions.support_calendar('1.32', NO_SCHEDULE, TODAY) == '' and gke_versions.support_calendar(None, SCHEDULE, TODAY) == ''
+    assert gke_versions.parse_day('2027-01-25') == date(2027, 1, 25) and gke_versions.parse_day('2027-Q2') is None and gke_versions.parse_day('TBD') is None
+
+
+def test_cluster_rows_carry_the_calendar_in_flagged_rows_and_as_one_informational_row_otherwise():
+    flagged = cluster_rows('p', cluster(master='1.30.4-gke.1289000', pools=[('default', '1.30.4-gke.1289000')]), SERVER_CONFIG, SCHEDULE, TODAY)
+    assert [(r['Component'], r['_status']) for r in flagged] == [('Control plane', 'Investigation Recommended'), ('Node pool default', 'Investigation Recommended')]
+    assert flagged[0]['Issue'] == ('1.30 is the oldest supported minor: the next to leave support. '
+                                   'Standard support ended 2025-09-16, extended support ended 2026-06-04 (schedule of 2026-12-30).')
+    fine = cluster_rows('p', cluster(pools=[('default', '1.32.4-gke.1289000')]), SERVER_CONFIG, SCHEDULE, TODAY)
+    assert fine == [{'Project': 'p', 'Cluster': 'prod', 'Location': 'us-central1', 'Component': 'Control plane', 'Version': '1.32.4-gke.1289000',
+                     'Issue': 'Support calendar: standard support ended 2026-04-27, extended support ends 2027-02-11 (schedule of 2026-12-30).', 'Fix': '', '_status': 'Informational'}]
+    assert cluster_rows('p', cluster(master='1.33.1-gke.1', pools=[('default', '1.33.1-gke.1')]), SERVER_CONFIG, SCHEDULE, TODAY) == []  # a minor the copy does not know: no calendar
+    assert cluster_rows('p', cluster(pools=[('default', '1.32.4-gke.1289000')]), SERVER_CONFIG, NO_SCHEDULE, TODAY) == []
+
+
+def test_the_check_is_informational_with_a_calendar_when_nothing_is_flagged(gcp, monkeypatch):
+    monkeypatch.setattr(gke_versions, 'load_schedule', lambda path=None: SCHEDULE)
+    fake = FakeContainer({'fine': [cluster('fine-1', pools=[('default', '1.32.4-gke.1289000')])], 'data': [cluster('data-1', master='1.31.4-gke.1289000', pools=[('old', '1.30.4-gke.1289000')])]})
+    gcp.discovery.apis['container'] = fake
+    writes = []
+    check_gke_supported_versions('org', [{'projectId': 'fine'}, {'projectId': 'data'}], JOB, sink=SimpleNamespace(write_finding=lambda job, name, record: writes.append(record)), today=TODAY)
+    record = writes[0]
+    assert record['Status'] == 'Investigation Recommended'  # the calendar never outranks a verdict
+    assert [(r['Cluster'], r['Component'], r['Issue'][:17]) for r in record['Finding']] == [
+        ('fine-1', 'Control plane', 'Support calendar:'), ('data-1', 'Control plane', 'Support calendar:'), ('data-1', 'Node pool old', '1.30 is the oldes')]
+    assert record['Finding'][2]['Issue'].endswith('Standard support ended 2025-09-16, extended support ended 2026-06-04 (schedule of 2026-12-30).')
+    writes.clear()
+    check_gke_supported_versions('org', [{'projectId': 'fine'}], JOB, sink=SimpleNamespace(write_finding=lambda job, name, record: writes.append(record)), today=TODAY)
+    assert writes[0]['Status'] == 'Informational' and len(writes[0]['Finding']) == 1  # nothing flagged: the calendar alone, Informational
+
+
+def test_the_bundled_schedule_is_fresh_well_formed_and_what_the_tool_writes():
+    """The copy of the official release schedule ships with the release: no older than MAX_AGE_DAYS (refresh it with tools/gke_schedule.py —
+    docs/development.md › Cut a release), one entry per minor with the two support dates as the page publishes them."""
+    document = json.loads(gke_versions.SCHEDULE_PATH.read_text(encoding='utf-8'))
+    as_of = date.fromisoformat(document['as_of'])
+    assert date.today() - as_of <= timedelta(days=gke_versions.MAX_AGE_DAYS), f'assets/gke_release_schedule.json is {(date.today() - as_of).days} days old: python tools/gke_schedule.py'
+    assert document['source'] == 'https://cloud.google.com/kubernetes-engine/docs/release-schedule' and len(document['minors']) >= 6
+    spec = importlib.util.spec_from_file_location('gke_schedule', pathlib.Path(gke_versions.SCHEDULE_PATH).parents[1] / 'tools' / 'gke_schedule.py')
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    for minor, entry in document['minors'].items():
+        assert minor_of(minor + '.0') == minor and set(entry) == {'regular_available', 'end_of_standard_support', 'end_of_extended_support'}
+        assert all(tool.DATE_TOKEN.match(value) for value in entry.values()), (minor, entry)
+    loaded = LOAD_SCHEDULE.__wrapped__()  # the check's loader, past the cache
+    assert loaded['as_of'] == document['as_of'] and loaded['minors'] == document['minors']
+    assert LOAD_SCHEDULE.__wrapped__('/nonexistent/schedule.json') == {'as_of': '', 'minors': {}}
+    # The tool's parser on the page's shape: two header rows, footnote superscripts, a quarter-level prediction.
+    page = ('<table><tr><th rowspan="2">Minor version</th><th colspan="2">Rapid</th><th colspan="2">Regular</th><th colspan="2">Stable</th><th colspan="2">Extended</th>'
+            '<th rowspan="2">End of standard support<sup>3</sup></th><th rowspan="2">End of extended support<sup>3</sup></th></tr>'
+            '<tr>' + '<th>Available</th><th>Auto Upgrade</th>' * 4 + '</tr>'
+            '<tr><td>1.34</td><td>2025-09-02</td><td>2025-10-28</td><td>2025-11-26</td><td>2026-03-10</td><td>2026-02-18</td><td>2026-06-09</td><td>2025-12-03</td><td>2027-Q2<sup>4</sup></td>'
+            '<td><i>2027-01-25</i><sup>5</sup></td><td>2027-11-25</td></tr></table>')
+    assert tool.parse_schedule(page) == {'1.34': {'rapid_available': '2025-09-02', 'rapid_auto_upgrade': '2025-10-28', 'regular_available': '2025-11-26', 'regular_auto_upgrade': '2026-03-10',
+                                                 'stable_available': '2026-02-18', 'stable_auto_upgrade': '2026-06-09', 'extended_available': '2025-12-03', 'extended_auto_upgrade': '2027-Q2',
+                                                 'end_of_standard_support': '2027-01-25', 'end_of_extended_support': '2027-11-25'}}
+    assert tool.asset_document(tool.parse_schedule(page), '2026-12-30')['minors'] == {'1.34': {'regular_available': '2025-11-26', 'end_of_standard_support': '2027-01-25', 'end_of_extended_support': '2027-11-25'}}
+    with pytest.raises(ValueError):
+        tool.parse_schedule('<table><tr><td>nothing</td></tr></table>')

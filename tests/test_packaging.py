@@ -314,7 +314,7 @@ def test_every_asset_a_test_reads_reaches_the_test_image():
     for name in sorted(referenced):
         assert f'assets/{name}' in copied, name  # into the application image (the data files) or the test image (the logo)
         assert f'!assets/{name}' in test_context, name
-    assert {line for line in app_context if line.startswith('!assets/')} == {'!assets/gcp_best_practices.csv', '!assets/cloud_armor_rulesets.json'}
+    assert {line for line in app_context if line.startswith('!assets/')} == {'!assets/gcp_best_practices.csv', '!assets/cloud_armor_rulesets.json', '!assets/gke_release_schedule.json'}  # v20.5: the release schedule
 
 
 # ---- The test image's file set, modelled from the two Dockerfiles and their ignore files, so a test that reads a file the
