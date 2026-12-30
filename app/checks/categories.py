@@ -81,7 +81,7 @@ CATEGORY_MAP = {
     "GKE Node Hardening": "Security & Identity", "GKE Threat Detection": "Security & Identity",
     # v18.2: upgrade readiness (windows, exclusions, notifications, surge, skew, PodDisruptionBudgets) and the metrics side.
     "GKE Upgrade Readiness": "Reliability & Resilience", "GKE Observability": "Operational Excellence & Observability",
-    "GKE Cluster Health": "Reliability & Resilience",  # v20.5: the third record of the cluster listing
+    "GKE Cluster Health": "Reliability & Resilience", "GKE Backup Coverage": "Reliability & Resilience",  # v20.5: the third and fourth records of the cluster listing
     # v18.3: the network edge.
     "Hybrid Connectivity": "Reliability & Resilience", "VPC Peering & Cloud NAT": "Reliability & Resilience",
     "Load Balancer Edge": "Security & Identity", "DNS Posture": "Security & Identity", "VPC Flow Logs": "Operational Excellence & Observability",
