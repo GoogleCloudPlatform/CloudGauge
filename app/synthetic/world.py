@@ -389,6 +389,14 @@ class PostQuantum:
 
 
 @dataclass(frozen=True)
+class GkeHealth:
+    """v20.5: what GKE Cluster Health reads from a cluster (``provider._cluster_asset`` and the ``clusters.list`` refresh)."""
+    status: str = "RUNNING"  # "RUNNING" | "DEGRADED" (with GKE's statusMessage)
+    condition: str = "none"  # "none" | "stockout" (GCE_STOCKOUT on the first node pool: Investigation) | "sa-deleted" (GKE_SERVICE_ACCOUNT_DELETED on the cluster: Action Required)
+    ca_days_left: int = 10950  # the control-plane CA's remaining life: 30 years for a new cluster; 300 (Investigation) and 45 (Action Required) for the old ones
+
+
+@dataclass(frozen=True)
 class ProjectProfile:
     index: int
     project_id: str
@@ -463,6 +471,7 @@ class ProjectProfile:
     detection: Detection = None  # v19.1
     support: tuple = ()  # v19.2: SupportCase per open case
     post_quantum: PostQuantum = None  # v20.2
+    gke_health: dict = field(default_factory=dict)  # v20.5: cluster name -> GkeHealth
 
     @property
     def project_number(self):
@@ -900,6 +909,11 @@ class SyntheticOrg:
             key_versions=tuple(name for name, probability in (("wrap-key", 0.25), ("mac-key", 0.15), ("pq-sign", 0.2), ("old-sign", 0.2)) if _chance(rng, probability)),
             tls_mix=rng.choice(["mixed", "mixed", "legacy", "all-13", "none"]), cm_map=rng.choice(["none", "attached", "attached", "orphan"]))  # v20.4 (drawn last again)
 
+        # v20.5 (drawn last again): what GKE Cluster Health reads per cluster — the state GKE reports, a condition, the CA's remaining life.
+        gke_health = {cluster.name: GkeHealth(status=rng.choice(["RUNNING"] * 11 + ["DEGRADED"]), condition=rng.choice(["none"] * 10 + ["stockout", "sa-deleted"]),
+                                              ca_days_left=rng.choice([10950, 10950, 10950, 3000, 300, 45]))
+                      for cluster in gke_clusters}
+
         return ProjectProfile(
             index=index, project_id=project_id, display_name=f"Synthetic Project {index}",
             folder_id=self.folder_of(index), denied=denied, osconfig_disabled=osconfig_disabled,
@@ -924,6 +938,7 @@ class SyntheticOrg:
             gke_auto_repair=gke_auto_repair, project_audit_configs=project_audit_configs, project_contact=project_contact,
             gke_operations=gke_operations, network_edge=network_edge, data_governance=data_governance, posture=posture, serverless=serverless, privileges=privileges,
             cost_levers=cost_levers, observability=observability, findings=findings, detection=detection, support=support, post_quantum=post_quantum,
+            gke_health=gke_health,
         )
 
     # --- the synthetic billing export (v18.8) ---
