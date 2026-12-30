@@ -93,3 +93,26 @@ p7IVVNGEItvESEcGwO8ghtG55NdNgM8ScCVxu7E6+C4OM/iFhFKxAjBV5sbfo2T9
 """
 
 PEM_BY_KEY = {"rsa2048": RSA_2048_PEM, "rsa3072": RSA_3072_PEM, "p256": P256_PEM, "p384": P384_PEM}
+
+
+# v20.5: a cluster CA with a chosen remaining life, for GKE Cluster Health (the real CAs expire in 2056 for new clusters, sooner for old ones).
+_CA_PEMS = {}
+
+
+def cluster_ca_pem(days_left):
+    """A self-signed P-256 CA certificate (``CN=synthetic-cluster-ca``) that expires ``days_left`` days from now, generated once per value."""
+    if days_left not in _CA_PEMS:
+        from datetime import datetime, timedelta, timezone
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic-cluster-ca")])
+        now = datetime.now(timezone.utc)
+        certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+                       .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=days_left))
+                       .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
+        _CA_PEMS[days_left] = certificate.public_bytes(serialization.Encoding.PEM).decode()
+    return _CA_PEMS[days_left]

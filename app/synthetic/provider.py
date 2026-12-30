@@ -35,6 +35,7 @@ An injected 429 is also counted where the real provider counts one
 carries it. The same request always gets the same data; only latency and
 injected errors are random.
 """
+import base64
 import json
 import logging
 import math
@@ -57,7 +58,7 @@ from googleapiclient.errors import HttpError
 from app.checks.cost import COST_RECOMMENDERS
 from app.checks.network import NETWORK_INSIGHT_TYPES
 from app.services import rate_limits
-from app.synthetic.certificates import P256_PEM, P384_PEM, PEM_BY_KEY, RSA_2048_PEM
+from app.synthetic.certificates import P256_PEM, P384_PEM, PEM_BY_KEY, RSA_2048_PEM, cluster_ca_pem
 from app.synthetic.world import (ADVISORY_TYPES, BEST_PRACTICES_CSV, GKE_CHANNEL_MINORS, GKE_MINORS, GKE_VERSIONS, HOST_PROJECT,
                                  INCIDENTS, ORG_ADVISORIES, ORG_IAM_RECOMMENDATION, PROJECT_ADVISORY, QUOTA_METRICS, REGIONS,
                                  SyntheticOrg, gke_version)
@@ -2205,8 +2206,15 @@ class SyntheticGcp:
                           **({"locations": list(zones[i])} if i < len(zones) else {}),  # v17.3
                           "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, **({"maxUnavailable": unavailable} if unavailable else {})},  # v18.2
                           "networkConfig": {"enablePrivateNodes": bool(h and h.private_nodes)}})
-        data = {"name": cluster.name, "location": cluster.location, "status": "RUNNING", "currentMasterVersion": cluster.master_version,
-                "nodePools": pools, "legacyAbac": {"enabled": bool(h and h.legacy_abac)}, "masterAuth": {"clusterCaCertificate": "c3ludGhldGlj"},
+        health = profile.gke_health.get(cluster.name)  # v20.5: the state GKE reports, a condition, the CA's remaining life
+        if health is not None and health.condition == "stockout" and pools:
+            pools[0]["conditions"] = [{"code": "GCE_STOCKOUT", "canonicalCode": "RESOURCE_EXHAUSTED", "message": f"Instance creation failed in {cluster.location}: no more capacity for e2-standard-4."}]
+        data = {"name": cluster.name, "location": cluster.location, "status": health.status if health else "RUNNING", "currentMasterVersion": cluster.master_version,
+                "nodePools": pools, "legacyAbac": {"enabled": bool(h and h.legacy_abac)},
+                "masterAuth": {"clusterCaCertificate": base64.b64encode(cluster_ca_pem(health.ca_days_left if health else 10950).encode()).decode()},
+                **({"statusMessage": "Cluster is degraded: a node pool failed to reach the control plane."} if health and health.status == "DEGRADED" else {}),
+                **({"conditions": [{"code": "GKE_SERVICE_ACCOUNT_DELETED", "canonicalCode": "PERMISSION_DENIED",
+                                    "message": "The Kubernetes Engine service agent was deleted from the project; nodes cannot be created."}]} if health and health.condition == "sa-deleted" else {}),
                 "loggingConfig": {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS"] + (["WORKLOADS"] if (h is None or h.workload_logs) else [])}},
                 "databaseEncryption": {"state": "ENCRYPTED" if (h and h.secrets_encryption) else "DECRYPTED"},
                 "securityPostureConfig": {"mode": "BASIC" if (h is None or h.security_posture) else "DISABLED",

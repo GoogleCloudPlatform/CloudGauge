@@ -3,6 +3,7 @@ v18.2 — GKE upgrade readiness & hygiene: the rules of ``app.checks.gke_operati
 production cluster as read in the plan, an Autopilot cluster, the probe cluster), the PodDisruptionBudget assets as
 Asset Inventory shows them, the status ladder with Informational, and the two checks end to end.
 """
+import base64
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -206,6 +207,56 @@ def test_pdb_rows_skip_the_system_namespaces_and_carry_the_fix():
 
 # --- observability -------------------------------------------------------------------------------------------------
 
+# --- cluster health (v20.5) ---------------------------------------------------------------------------------------
+
+def ca_b64(days_left):
+    """A cluster CA (base64 PEM, as ``masterAuth.clusterCaCertificate`` carries it) that expires ``days_left`` days from NOW."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'test-cluster-ca')])
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(7)
+                   .not_valid_before(NOW - timedelta(days=1825)).not_valid_after(NOW + timedelta(days=days_left)).sign(key, hashes.SHA256()))
+    return base64.b64encode(certificate.public_bytes(serialization.Encoding.PEM)).decode()
+
+
+def test_ca_expiry_reads_the_clusters_own_certificate_and_never_invents_one():
+    expires = ops.ca_expiry({'masterAuth': {'clusterCaCertificate': ca_b64(40)}})
+    assert expires == NOW + timedelta(days=40)
+    assert ops.ca_expiry({'masterAuth': {'clusterCaCertificate': 'c3ludGhldGlj'}}) is None  # the synthetic placeholder of v17.1: not a certificate
+    assert ops.ca_expiry({'masterAuth': {}}) is None and ops.ca_expiry({}) is None
+    assert ops.condition_code({'code': 'GCE_STOCKOUT', 'canonicalCode': 'RESOURCE_EXHAUSTED'}) == 'GCE_STOCKOUT'
+    assert ops.condition_code({'code': 'UNKNOWN', 'canonicalCode': 'FAILED_PRECONDITION'}) == 'FAILED_PRECONDITION' and ops.condition_code({}) == 'UNKNOWN'
+
+
+def test_cluster_health_rows_states_conditions_the_ca_and_an_alpha_cluster():
+    def rows_of(**overrides):
+        return [(r['Component'], r['Issue'], r['_status']) for r in ops.cluster_health_rows(fact(ready_cluster(**overrides)), NOW)]
+    assert rows_of() == [] and rows_of(masterAuth={'clusterCaCertificate': ca_b64(3000)}) == []  # RUNNING, no condition, a CA good for years: nothing to say
+    assert rows_of(status='DEGRADED', statusMessage='A node pool failed to reach the control plane.') == [('(cluster)', 'Cluster degraded.', AR)]
+    assert rows_of(status='RECONCILING') == [('(cluster)', 'Cluster reconciling.', INFO)]
+    assert rows_of(conditions=[{'code': 'GKE_SERVICE_ACCOUNT_DELETED', 'message': 'The service agent was deleted.'}]) == [('(cluster)', 'Cluster condition GKE_SERVICE_ACCOUNT_DELETED.', AR)]
+    pools = [{'name': 'default-pool', 'status': 'RUNNING_WITH_ERROR', 'statusMessage': 'Some nodes failed to register.', 'version': '1.32.13-gke.2662000',
+              'conditions': [{'code': 'GCE_STOCKOUT', 'canonicalCode': 'RESOURCE_EXHAUSTED', 'message': 'No capacity for e2-standard-4 in asia-south1-b.'}],
+              'management': {'autoUpgrade': True}, 'upgradeSettings': {'maxSurge': 1, 'strategy': 'SURGE'}}]
+    assert rows_of(nodePools=pools) == [('default-pool', 'Node pool running with error.', AR), ('default-pool', 'Node pool condition GCE_STOCKOUT.', IR)]
+    rows = ops.cluster_health_rows(fact(ready_cluster(nodePools=pools)), NOW)
+    assert rows[0]['Detail'] == 'Some nodes failed to register.' and rows[1]['Fix'].startswith('wait, or move the pool')
+    assert rows_of(masterAuth={'clusterCaCertificate': ca_b64(40)}) == [('(cluster)', 'Control-plane CA expires within 90 days.', AR)]
+    assert rows_of(masterAuth={'clusterCaCertificate': ca_b64(300)}) == [('(cluster)', 'Control-plane CA expires within a year.', IR)]
+    assert rows_of(masterAuth={'clusterCaCertificate': ca_b64(-3)}) == [('(cluster)', 'Control-plane CA expired.', AR)]
+    ca = ops.cluster_health_rows(fact(ready_cluster(masterAuth={'clusterCaCertificate': ca_b64(40)})), NOW)[0]
+    assert ca['Detail'].startswith(f'The cluster CA is valid until {(NOW + timedelta(days=40)):%Y-%m-%d} (expires in 40 day(s)): past that date nodes and clients can no longer authenticate')
+    assert ca['Fix'] == ('gcloud container clusters update cluster-stark --location=asia-south1 --project=p1 --start-credential-rotation && '
+                         'gcloud container clusters get-credentials cluster-stark --location=asia-south1 --project=p1  # on every client, then: '
+                         'gcloud container clusters update cluster-stark --location=asia-south1 --project=p1 --complete-credential-rotation')
+    assert rows_of(enableKubernetesAlpha=True, expireTime=stamp(20)) == [('(cluster)', 'Alpha cluster.', INFO)]
+    assert ops.cluster_health_rows(fact(ready_cluster(enableKubernetesAlpha=True, expireTime=stamp(20))), NOW)[0]['Detail'].startswith(f'Alpha clusters are deleted automatically — this one on {(NOW + timedelta(days=20)):%Y-%m-%d}')
+    assert ops.HEALTH_ALL_CLEAR.startswith('Every cluster and node pool under the scope is RUNNING') and ops.CLUSTER_HEALTH_CHECK in ops.GKE_OPERATIONS_CHECKS
+
+
 def test_observability_issues():
     assert [(s, st) for s, _, _, st in ops.observability_issues(production_cluster())] == [('Control-plane metrics', IR)]
     assert ops.observability_issues(ready_cluster()) == []
@@ -280,6 +331,7 @@ def test_the_check_writes_both_records_from_two_listings(gcp, monkeypatch):
     assert all('_status' not in r for r in readiness['Finding']) and 'Fix' in readiness['Finding'][2]
     observability = records['GKE Observability']
     assert observability['Status'] == IR and [(r['Signal'], r['State'][:3]) for r in observability['Finding']] == [('Control-plane metrics', 'off')]
+    assert records['GKE Cluster Health'] == {'Check': 'GKE Cluster Health', 'Finding': [{'Status': ops.HEALTH_ALL_CLEAR}], 'Status': C}  # v20.5: the third record, same facts
     assert sink.not_checked() == []
 
 
@@ -338,7 +390,7 @@ def test_the_check_without_clusters_and_with_a_failed_budget_listing(gcp, monkey
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Down())
     sink = Sink()
     ops.check_gke_operations('organization', '1', JOB, sink=sink, now=NOW)
-    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'GKE Upgrade Readiness': 'Error', 'GKE Observability': 'Error'}
+    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'GKE Upgrade Readiness': 'Error', 'GKE Observability': 'Error', 'GKE Cluster Health': 'Error'}
 
 
 # --- the hardening additions draw their line at 18.2 ---------------------------------------------------------------

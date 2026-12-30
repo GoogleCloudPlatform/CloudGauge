@@ -20,18 +20,29 @@ judges with pure functions:
 - **GKE Observability** (Operations): system metrics off (Action Required),
   control-plane metrics off, Managed Service for Prometheus off, NodeLocal
   DNSCache off on Standard clusters.
+- **GKE Cluster Health** (Reliability, v20.5): a cluster or node pool GKE
+  reports as DEGRADED, ERROR or RUNNING_WITH_ERROR (Action Required, with its
+  ``statusMessage``) or in a transient state (Informational); every
+  ``StatusCondition`` — the service agent deleted, the KMS key unusable, the CA
+  expiring are Action Required, the rest (a stockout, a quota, an operator's
+  note) Investigation; the control-plane CA expired or expiring within 90 days
+  (Action Required) or within a year (Investigation), read from the cluster's
+  own certificate; an alpha cluster's deletion date. Same facts, no new call.
 
 Autopilot clusters get the cluster-level rows (window, exclusions,
-notifications, metrics, budgets) and no node-pool rows: Google manages their
-pools. System namespaces' budgets (``kube-*``, ``gke-*``, ``gmp-*``,
-``config-management-*``) are Google's and are not judged. Every finding reaches
-a verdict or an all-clear row; a cluster listing that fails is both checks'
-Error; a budget listing that fails leaves the budget rule under *Projects not
-checked* and the rest of the check standing.
+notifications, metrics, budgets, health) and no node-pool readiness rows:
+Google manages their pools (a pool's own ERROR state is still reported). System
+namespaces' budgets (``kube-*``, ``gke-*``, ``gmp-*``, ``config-management-*``)
+are Google's and are not judged. Every finding reaches a verdict or an all-clear
+row; a cluster listing that fails is all three checks' Error; a budget listing
+that fails leaves the budget rule under *Projects not checked* and the rest of
+the check standing.
 """
+import base64
 import logging
 from datetime import datetime, timezone
 
+from cryptography import x509
 from google.cloud import asset_v1
 
 from app.checks.gke_security import cluster_update, is_autopilot, list_cluster_facts
@@ -41,7 +52,8 @@ from app.services import gcp
 
 UPGRADE_READINESS_CHECK = "GKE Upgrade Readiness"
 OBSERVABILITY_CHECK = "GKE Observability"
-GKE_OPERATIONS_CHECKS = (UPGRADE_READINESS_CHECK, OBSERVABILITY_CHECK)
+CLUSTER_HEALTH_CHECK = "GKE Cluster Health"  # v20.5
+GKE_OPERATIONS_CHECKS = (UPGRADE_READINESS_CHECK, OBSERVABILITY_CHECK, CLUSTER_HEALTH_CHECK)
 PDB_ASSET = "policy.k8s.io/PodDisruptionBudget"
 
 ACTION_REQUIRED, INVESTIGATION, INFORMATIONAL, COMPLIANT = "Action Required", "Investigation Recommended", "Informational", "Compliant"
@@ -61,6 +73,23 @@ UPGRADE_ALL_CLEAR = ("Every cluster has a maintenance window and upgrade notific
 OBSERVABILITY_ALL_CLEAR = ("Every cluster sends system and control-plane metrics to Cloud Monitoring and runs Managed Service for Prometheus; "
                            "every Standard cluster runs NodeLocal DNSCache.")
 EXAMPLE_WINDOW = "--maintenance-window-start=2026-01-03T18:00:00Z --maintenance-window-end=2026-01-03T22:00:00Z --maintenance-window-recurrence='FREQ=WEEKLY;BYDAY=SA,SU'"
+# v20.5: GKE Cluster Health — the cluster's and its pools' state and conditions as GKE reports them, and the control-plane CA's expiry
+# read from the cluster's own certificate (``masterAuth.clusterCaCertificate``). Clusters created since 2024 carry 30-year CAs; the
+# ones created before carry 5-year CAs, which is what the rule is for.
+CA_CRITICAL_DAYS, CA_WARNING_DAYS = 90, 365
+BROKEN_STATUSES = ("DEGRADED", "ERROR", "RUNNING_WITH_ERROR")
+TRANSIENT_STATUSES = ("PROVISIONING", "RECONCILING", "STOPPING")
+BROKEN_CONDITIONS = ("GKE_SERVICE_ACCOUNT_DELETED", "CLOUD_KMS_KEY_ERROR", "CA_EXPIRING")  # the cluster cannot run or will stop: Action Required
+CONDITION_FIXES = {
+    "GKE_SERVICE_ACCOUNT_DELETED": "restore the Kubernetes Engine service agent: gcloud projects add-iam-policy-binding <project> "
+                                   "--member=serviceAccount:service-<project-number>@container-engine-robot.iam.gserviceaccount.com --role=roles/container.serviceAgent",
+    "CLOUD_KMS_KEY_ERROR": "re-enable or restore the Cloud KMS key that encrypts the cluster's secrets (gcloud kms keys versions enable …)",
+    "CA_EXPIRING": "rotate the credentials: gcloud container clusters update <cluster> --start-credential-rotation, then --complete-credential-rotation",
+    "GCE_STOCKOUT": "wait, or move the pool to another zone or machine type (gcloud container node-pools update … --node-locations)",
+    "GCE_QUOTA_EXCEEDED": "raise the Compute Engine quota the message names (gcloud compute regions describe <region> shows usage)",
+    "SET_BY_OPERATOR": "—",
+}
+HEALTH_ALL_CLEAR = "Every cluster and node pool under the scope is RUNNING without a condition, and no control-plane CA expires within a year."
 
 
 # --- facts about a cluster -------------------------------------------------------------------------------------
@@ -264,6 +293,71 @@ def pdb_rows(assets):
     return rows
 
 
+# --- cluster health (v20.5) ---------------------------------------------------------------------------------------
+
+def ca_expiry(cluster):
+    """When the cluster's CA certificate expires (``masterAuth.clusterCaCertificate``: a base64 PEM), or ``None`` when absent or unreadable
+    — no certificate, no row: the rule never invents an alarm."""
+    text = (cluster.get("masterAuth") or {}).get("clusterCaCertificate")
+    if not text:
+        return None
+    try:
+        certificate = x509.load_pem_x509_certificate(base64.b64decode(str(text)))
+    except Exception:  # noqa: BLE001 — not a certificate (a synthetic placeholder, a truncated copy)
+        return None
+    expires = getattr(certificate, "not_valid_after_utc", None)
+    return expires if expires is not None else certificate.not_valid_after.replace(tzinfo=timezone.utc)
+
+
+def condition_code(condition):
+    """A ``StatusCondition``'s code: ``code`` when it says something, else its ``canonicalCode`` (the gRPC code), else UNKNOWN."""
+    code = str(condition.get("code") or "").upper()
+    return code if code and code != "UNKNOWN" else str(condition.get("canonicalCode") or "UNKNOWN").upper()
+
+
+def cluster_health_rows(fact, now):
+    """The *GKE Cluster Health* rows of one cluster: a cluster or node pool GKE reports as DEGRADED, ERROR or RUNNING_WITH_ERROR
+    (Action Required, with GKE's ``statusMessage``), one in a transient state (Informational), every ``StatusCondition`` (Action Required
+    for the ones that stop the cluster — the service agent deleted, the KMS key unusable, the CA expiring — Investigation for the rest), the
+    control-plane CA expired or expiring within 90 days (Action Required) or within a year (Investigation), and an alpha cluster's deletion date."""
+    cluster, rows = fact["data"], []
+    base = {"Project": fact["project_id"], "Cluster": fact["name"], "Location": fact["location"]}
+
+    def row(component, issue, detail, fix, status):
+        rows.append({**base, "Component": component or "(cluster)", "Issue": issue, "Detail": detail, "Fix": fix, "_status": status})
+
+    def state_rows(component, data, kind):
+        status = str(data.get("status") or "RUNNING").upper()
+        message = str(data.get("statusMessage") or "").strip()
+        if status in BROKEN_STATUSES:
+            row(component, f"{kind.capitalize()} {status.lower().replace('_', ' ')}.", message or f"GKE reports the {kind} as {status}: it is not fully serving.", "—", ACTION_REQUIRED)
+        elif status in TRANSIENT_STATUSES:
+            row(component, f"{kind.capitalize()} {status.lower()}.", message or f"An operation is in progress; the {kind} is not fully available until it ends.", "—", INFORMATIONAL)
+        for condition in data.get("conditions") or []:
+            code = condition_code(condition)
+            row(component, f"{kind.capitalize()} condition {code}.", str(condition.get("message") or "").strip() or f"GKE reports {code} on the {kind}.",
+                CONDITION_FIXES.get(code, "—"), ACTION_REQUIRED if code in BROKEN_CONDITIONS else INVESTIGATION)
+
+    state_rows(None, cluster, "cluster")
+    for pool in cluster.get("nodePools") or []:
+        state_rows(pool.get("name"), pool, "node pool")
+    expires = ca_expiry(cluster)
+    if expires is not None:
+        days = (expires - now).days
+        if days <= CA_WARNING_DAYS:
+            when = f"expired {-days} day(s) ago" if days < 0 else f"expires in {days} day(s)"
+            row(None, "Control-plane CA expired." if days < 0 else f"Control-plane CA expires within {'90 days' if days <= CA_CRITICAL_DAYS else 'a year'}.",
+                f"The cluster CA is valid until {expires:%Y-%m-%d} ({when}): past that date nodes and clients can no longer authenticate to the control plane. "
+                "Credential rotation re-issues the CA; every kubectl and CI client must fetch new credentials before the rotation is completed.",
+                f"{cluster_update(fact, '--start-credential-rotation')} && gcloud container clusters get-credentials {fact['name']} --location={fact['location']} "
+                f"--project={fact['project_id']}  # on every client, then: {cluster_update(fact, '--complete-credential-rotation')}",
+                ACTION_REQUIRED if days <= CA_CRITICAL_DAYS else INVESTIGATION)
+    if cluster.get("enableKubernetesAlpha"):
+        gone = parse_time(cluster.get("expireTime"))
+        row(None, "Alpha cluster.", f"Alpha clusters are deleted automatically{f' — this one on {gone:%Y-%m-%d}' if gone else ' after 30 days'} and cannot be upgraded.", "—", INFORMATIONAL)
+    return rows
+
+
 # --- observability -----------------------------------------------------------------------------------------------
 
 def monitoring_components(cluster):
@@ -344,7 +438,8 @@ def refresh_facts(facts, container, skipped):
 
 
 def check_gke_operations(scope, scope_id, job_id, *, sink, now=None):
-    """*GKE Upgrade Readiness* and *GKE Observability* from the scope's cluster and PodDisruptionBudget listings (v18.2)."""
+    """*GKE Upgrade Readiness*, *GKE Observability* (v18.2) and *GKE Cluster Health* (v20.5) from the scope's cluster and PodDisruptionBudget
+    listings — the third record from the same facts, no further call."""
     print(f"🔧 [{job_id}] Checking GKE upgrade readiness and observability under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
@@ -370,3 +465,4 @@ def check_gke_operations(scope, scope_id, job_id, *, sink, now=None):
     write_rows(sink, job_id, UPGRADE_READINESS_CHECK, rows, UPGRADE_ALL_CLEAR)
     skipped.write(sink, job_id)
     write_rows(sink, job_id, OBSERVABILITY_CHECK, [row for fact in facts for row in observability_rows(fact)], OBSERVABILITY_ALL_CLEAR)
+    write_rows(sink, job_id, CLUSTER_HEALTH_CHECK, [row for fact in facts for row in cluster_health_rows(fact, now)], HEALTH_ALL_CLEAR)  # v20.5

@@ -278,7 +278,7 @@ The `Check` values a scan can write — the `Check` column of the CSV, `check_na
 * Duplicate Log Routing
 * Cost-Saving Recommendations *(the registry's plan name: written only when the whole check raises, as an Error record)*
 
-**Reliability & Resilience** (25 names)
+**Reliability & Resilience** (26 names)
 
 * Cloud Storage Versioning
 * GKE Hygiene
@@ -297,6 +297,7 @@ The `Check` values a scan can write — the `Check` column of the CSV, `check_na
 * Reservation Coverage
 * Capacity Signals
 * GKE Upgrade Readiness
+* GKE Cluster Health
 * Hybrid Connectivity
 * VPC Peering & Cloud NAT
 * AlloyDB Posture

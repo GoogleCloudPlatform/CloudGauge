@@ -218,7 +218,7 @@ app/
 │   ├── impersonation.py #   Service Account Impersonation: who can become which service account, with reach (v17.1)
 │   ├── perimeters.py    #   VPC Service Controls Coverage (v17.1)
 │   ├── exposure.py      #   Incident Exposure: the assets without failover where an incident happened, derived from the scan itself (v17.3)
-│   ├── gke_operations.py#   GKE Upgrade Readiness, GKE Observability (v18.2)
+│   ├── gke_operations.py#   GKE Upgrade Readiness, GKE Observability (v18.2), GKE Cluster Health (v20.5)
 │   ├── network_edge.py  #   Hybrid Connectivity, Load Balancer Edge, DNS Posture, VPC Flow Logs, VPC Peering & Cloud NAT (v18.3)
 │   ├── data_governance.py # BigQuery Governance, Cloud SQL Flags, AlloyDB Posture, KMS Keys, API Keys (v18.4)
 │   ├── vm_hardening.py  #   VM Service Accounts, VM Hardening (v18.5)
