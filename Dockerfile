@@ -28,6 +28,8 @@ COPY VERSION .
 COPY assets/gcp_best_practices.csv ./assets/gcp_best_practices.csv
 # The Cloud Armor ruleset generations of the Cloud Armor Policy Content check ship with the release (v18.6).
 COPY assets/cloud_armor_rulesets.json ./assets/cloud_armor_rulesets.json
+# The GKE release schedule GKE Supported Versions shows the support dates from (v20.5): refreshed by tools/gke_schedule.py at each release.
+COPY assets/gke_release_schedule.json ./assets/gke_release_schedule.json
 
 # Step 6: Run as an unprivileged user. It needs a home directory: gunicorn's
 # control server keeps its socket under $HOME.
