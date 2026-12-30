@@ -397,6 +397,8 @@ class GkeHealth:
     # Backup for GKE (GKE Backup Coverage): "agent-off" | "none" (the agent, no plan) | "ok" (a daily plan, a fresh backup) | "failed" (the last backup failed) |
     # "manual" (a plan without a schedule) | "short" (retention 3 days, an RPO at risk) | "stale" (no successful backup in 12 days)
     backup: str = "ok"
+    # the cluster's workloads (GKE Upgrade Readiness, the budget rule): "none" | "covered" (shop/api, 3 replicas, a budget) | "mixed" (api covered; shop/worker 2 replicas and search/index 2 replicas uncovered; shop/cron 1 replica)
+    workloads: str = "none"
 
 
 @dataclass(frozen=True)
@@ -915,7 +917,8 @@ class SyntheticOrg:
         # v20.5 (drawn last again): what GKE Cluster Health reads per cluster — the state GKE reports, a condition, the CA's remaining life.
         gke_health = {cluster.name: GkeHealth(status=rng.choice(["RUNNING"] * 11 + ["DEGRADED"]), condition=rng.choice(["none"] * 10 + ["stockout", "sa-deleted"]),
                                               ca_days_left=rng.choice([10950, 10950, 10950, 3000, 300, 45]),
-                                              backup=rng.choice(["agent-off", "agent-off", "none", "none", "ok", "ok", "ok", "failed", "manual", "short", "stale"]))
+                                              backup=rng.choice(["agent-off", "agent-off", "none", "none", "ok", "ok", "ok", "failed", "manual", "short", "stale"]),
+                                              workloads=rng.choice(["none", "covered", "mixed", "mixed"]))
                       for cluster in gke_clusters}
 
         return ProjectProfile(
