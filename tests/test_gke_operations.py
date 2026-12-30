@@ -318,12 +318,15 @@ def test_the_check_writes_both_records_from_two_listings(gcp, monkeypatch):
             listings.append((request['parent'], tuple(request['asset_types'])))
             if request['asset_types'] == ['container.googleapis.com/Cluster']:
                 return [cluster_asset(production_cluster()), cluster_asset(ready_cluster(name='ready', status='STOPPING'))]
-            return [pdb_asset('payments', 'api-pdb', {'maxUnavailable': 0}, {'disruptionsAllowed': 0, 'expectedPods': 2}),
-                    pdb_asset('kube-system', 'kube-dns-pdb', {'maxUnavailable': 0})]
+            if request['asset_types'] == ['policy.k8s.io/PodDisruptionBudget']:
+                return [pdb_asset('payments', 'api-pdb', {'maxUnavailable': 0}, {'disruptionsAllowed': 0, 'expectedPods': 2}),
+                        pdb_asset('kube-system', 'kube-dns-pdb', {'maxUnavailable': 0})]
+            return []  # v20.5: the plans and backups (none here: the production cluster has no agent)
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Assets())
     sink = Sink()
     ops.check_gke_operations('organization', '987654321', JOB, sink=sink, now=NOW)
-    assert listings == [('organizations/987654321', ('container.googleapis.com/Cluster',)), ('organizations/987654321', ('policy.k8s.io/PodDisruptionBudget',))]
+    assert listings == [('organizations/987654321', ('container.googleapis.com/Cluster',)), ('organizations/987654321', ('policy.k8s.io/PodDisruptionBudget',)),
+                        ('organizations/987654321', ('gkebackup.googleapis.com/BackupPlan', 'gkebackup.googleapis.com/Backup'))]  # v20.5: the plans and backups (the fake has no search index)
     records = sink.by_check()
     readiness = records['GKE Upgrade Readiness']
     assert readiness['Status'] == AR and [(r['Cluster'], r['Issue'][:23]) for r in readiness['Finding']] == [
@@ -332,6 +335,9 @@ def test_the_check_writes_both_records_from_two_listings(gcp, monkeypatch):
     observability = records['GKE Observability']
     assert observability['Status'] == IR and [(r['Signal'], r['State'][:3]) for r in observability['Finding']] == [('Control-plane metrics', 'off')]
     assert records['GKE Cluster Health'] == {'Check': 'GKE Cluster Health', 'Finding': [{'Status': ops.HEALTH_ALL_CLEAR}], 'Status': C}  # v20.5: the third record, same facts
+    coverage = records['GKE Backup Coverage']  # v20.5: the fourth — the production cluster runs no Backup for GKE agent
+    assert coverage['Status'] == INFO and [(r['Cluster'], r['Plan'], r['Issue']) for r in coverage['Finding']] == [('cluster-stark', '—', 'Backup for GKE agent off.')]
+    assert coverage['Finding'][0]['Fix'] == 'gcloud container clusters update cluster-stark --location=asia-south1 --project=p1 --update-addons=BackupRestore=ENABLED'
     assert sink.not_checked() == []
 
 
@@ -372,12 +378,13 @@ def test_the_check_without_clusters_and_with_a_failed_budget_listing(gcp, monkey
     records = sink.by_check()
     assert records['GKE Upgrade Readiness'] == {'Check': 'GKE Upgrade Readiness', 'Finding': [{'Status': ops.UPGRADE_ALL_CLEAR}], 'Status': C}
     assert records['GKE Observability']['Status'] == C
+    assert records['GKE Backup Coverage'] == {'Check': 'GKE Backup Coverage', 'Finding': [{'Status': 'No GKE cluster under the scope.'}], 'Status': C}  # v20.5: no cluster, no plan read
 
     class Flaky:
         def list_assets(self, request):
             if request['asset_types'] == ['policy.k8s.io/PodDisruptionBudget']:
                 raise RuntimeError('403 the inventory may not be read')
-            return [cluster_asset(ready_cluster())]
+            return [cluster_asset(ready_cluster())] if request['asset_types'] == ['container.googleapis.com/Cluster'] else []
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Flaky())
     sink = Sink()
     ops.check_gke_operations('folder', '42', JOB, sink=sink, now=NOW)
@@ -390,7 +397,7 @@ def test_the_check_without_clusters_and_with_a_failed_budget_listing(gcp, monkey
     monkeypatch.setattr(ops.gcp, 'asset_client', lambda credentials=None: Down())
     sink = Sink()
     ops.check_gke_operations('organization', '1', JOB, sink=sink, now=NOW)
-    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'GKE Upgrade Readiness': 'Error', 'GKE Observability': 'Error', 'GKE Cluster Health': 'Error'}
+    assert {name: record['Status'] for name, record in sink.by_check().items()} == {'GKE Upgrade Readiness': 'Error', 'GKE Observability': 'Error', 'GKE Cluster Health': 'Error', 'GKE Backup Coverage': 'Error'}
 
 
 # --- the hardening additions draw their line at 18.2 ---------------------------------------------------------------

@@ -1495,6 +1495,7 @@ class SyntheticGcp:
             found += self._org_policy_assets([profile], [], asset_types, with_org=False)
             found += self._storage_assets(profile, asset_types)
             found += self._pqc_assets(profile, asset_types)
+            found += self._backup_assets(profile, asset_types)
             found += self._role_assets(profile, asset_types)
             return found
         # Folder- or organization-wide listing: one pass over the projects in scope.
@@ -1520,6 +1521,7 @@ class SyntheticGcp:
             found += self._observability_assets(profile, asset_types)
             found += self._firewall_assets(profile, asset_types)
             found += self._pqc_assets(profile, asset_types)
+            found += self._backup_assets(profile, asset_types)
             found += self._role_assets(profile, asset_types)
         if "iam.googleapis.com/Role" in asset_types and folder_id is None:  # v20.3: the organization's own custom roles, in an organization listing
             found += [SimpleNamespace(name=f"//iam.googleapis.com/{role['name']}", resource=SimpleNamespace(data=dict(role), parent=f"//cloudresourcemanager.googleapis.com/organizations/{self.world.org_id}"))
@@ -1626,6 +1628,40 @@ class SyntheticGcp:
             for key_name, number_, algorithm, state in versions:
                 asset("cloudkms", f"locations/{region}/keyRings/ring-main/cryptoKeys/{key_name}/cryptoKeyVersions/{number_}",
                       {"name": f"{ring}/cryptoKeys/{key_name}/cryptoKeyVersions/{number_}", "algorithm": algorithm, "state": state, "protectionLevel": "SOFTWARE", "createTime": _iso(100)})
+        return found
+
+    def _backup_assets(self, profile, asset_types):
+        """v20.5: the Backup for GKE plans and backups of the project's clusters, as the inventory listing shows them (``GkeHealth.backup``)."""
+        if "gkebackup.googleapis.com/BackupPlan" not in asset_types and "gkebackup.googleapis.com/Backup" not in asset_types:
+            return []
+        found, project_id, number = [], profile.project_id, profile.project_number
+
+        def asset(path, data):
+            found.append(SimpleNamespace(name=f"//gkebackup.googleapis.com/projects/{project_id}/{path}",
+                                         resource=SimpleNamespace(data=data, parent=f"//cloudresourcemanager.googleapis.com/projects/{number}")))
+        for cluster in profile.gke_clusters:
+            health = profile.gke_health.get(cluster.name)
+            kind = health.backup if health else "ok"
+            if kind in ("agent-off", "none"):
+                continue
+            location = cluster.location
+            plan_path = f"locations/{location}/backupPlans/{cluster.name}-daily"
+            plan_name = f"projects/{project_id}/{plan_path}"
+            plan = {"name": plan_name, "cluster": f"projects/{project_id}/locations/{location}/clusters/{cluster.name}", "state": "READY", "createTime": _iso(30),
+                    "backupConfig": {"allNamespaces": True, "includeSecrets": True, "includeVolumeData": True},
+                    "retentionPolicy": {"backupRetainDays": 3 if kind == "short" else 14}, "rpoRiskLevel": 2 if kind == "short" else 1,
+                    **({"rpoRiskReason": "No RPO config is defined. Switch to RPO schedule for better protection."} if kind == "short" else {}),
+                    **({"backupSchedule": {"cronSchedule": "0 3 * * *", "nextScheduledBackupTime": _iso(-1)}} if kind != "manual" else {})}
+            if "gkebackup.googleapis.com/BackupPlan" in asset_types:
+                asset(plan_path, plan)
+            if "gkebackup.googleapis.com/Backup" in asset_types:
+                backups = {"ok": [("b-1", "SUCCEEDED", 1, "")], "failed": [("b-1", "SUCCEEDED", 3, ""), ("b-2", "FAILED", 1, "Volume snapshot failed: the disk is being deleted.")],
+                           "manual": [("manual-1", "SUCCEEDED", 20, "")], "short": [("b-1", "SUCCEEDED", 1, "")], "stale": [("b-1", "SUCCEEDED", 12, "")]}[kind]
+                for name, state, days, reason in backups:
+                    asset(f"{plan_path}/backups/{name}", {"name": f"{plan_name}/backups/{name}", "state": state, "createTime": _iso(days), "completeTime": _iso(days - 0.01),
+                                                          "manual": kind == "manual", "retainDays": 3 if kind == "short" else 14, "sizeBytes": "935003",
+                                                          **({"stateReason": reason} if reason else {}),
+                                                          "clusterMetadata": {"cluster": plan["cluster"], "gkeVersion": f"v{cluster.master_version}"}})
         return found
 
     def _storage_assets(self, profile, asset_types):
@@ -2241,7 +2277,8 @@ class SyntheticGcp:
         components = (["SYSTEM_COMPONENTS"] if (o is None or o.system_metrics) else []) + (["APISERVER", "SCHEDULER", "CONTROLLER_MANAGER"] if (o and o.control_plane_metrics) else [])
         data["monitoringConfig"] = {"componentConfig": {"enableComponents": components},
                                     "managedPrometheusConfig": {"enabled": bool(h and h.autopilot) or (o is None or o.managed_prometheus)}}
-        data["addonsConfig"] = {"dnsCacheConfig": {"enabled": o is None or o.dns_cache}, "gcePersistentDiskCsiDriverConfig": {"enabled": True}}
+        data["addonsConfig"] = {"dnsCacheConfig": {"enabled": o is None or o.dns_cache}, "gcePersistentDiskCsiDriverConfig": {"enabled": True},
+                                "gkeBackupAgentConfig": {"enabled": health is None or health.backup != "agent-off"}}  # v20.5
         policy = {"resourceVersion": "e3b0c442"}
         if o and o.maintenance_window:
             policy["window"] = {"recurringWindow": {"window": {"startTime": "2026-01-03T18:00:00Z", "endTime": "2026-01-03T22:00:00Z"}, "recurrence": "FREQ=WEEKLY;BYDAY=SA,SU"}}

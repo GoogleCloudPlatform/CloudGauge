@@ -28,15 +28,19 @@ judges with pure functions:
   note) Investigation; the control-plane CA expired or expiring within 90 days
   (Action Required) or within a year (Investigation), read from the cluster's
   own certificate; an alpha cluster's deletion date. Same facts, no new call.
+- **GKE Backup Coverage** (Reliability, v20.5; rules in ``app.checks.gke_backup``):
+  the Backup for GKE agent off, no active plan, a plan without a schedule, a
+  last backup that failed or none in a week, an RPO at risk, a short retention
+  — from one inventory read of the plans and backups, joined to the clusters.
 
 Autopilot clusters get the cluster-level rows (window, exclusions,
 notifications, metrics, budgets, health) and no node-pool readiness rows:
 Google manages their pools (a pool's own ERROR state is still reported). System
 namespaces' budgets (``kube-*``, ``gke-*``, ``gmp-*``, ``config-management-*``)
 are Google's and are not judged. Every finding reaches a verdict or an all-clear
-row; a cluster listing that fails is all three checks' Error; a budget listing
-that fails leaves the budget rule under *Projects not checked* and the rest of
-the check standing.
+row; a cluster listing that fails is all four checks' Error; a budget or a
+backup listing that fails leaves that rule under *Projects not checked* and the
+rest of the check standing.
 """
 import base64
 import logging
@@ -45,6 +49,7 @@ from datetime import datetime, timezone
 from cryptography import x509
 from google.cloud import asset_v1
 
+from app.checks.gke_backup import BACKUP_ALL_CLEAR, BACKUP_COVERAGE_CHECK, BACKUP_TYPES, backup_rows
 from app.checks.gke_security import cluster_update, is_autopilot, list_cluster_facts
 from app.checks.not_checked import NotChecked
 from app.config import SCOPES
@@ -53,7 +58,7 @@ from app.services import gcp
 UPGRADE_READINESS_CHECK = "GKE Upgrade Readiness"
 OBSERVABILITY_CHECK = "GKE Observability"
 CLUSTER_HEALTH_CHECK = "GKE Cluster Health"  # v20.5
-GKE_OPERATIONS_CHECKS = (UPGRADE_READINESS_CHECK, OBSERVABILITY_CHECK, CLUSTER_HEALTH_CHECK)
+GKE_OPERATIONS_CHECKS = (UPGRADE_READINESS_CHECK, OBSERVABILITY_CHECK, CLUSTER_HEALTH_CHECK, BACKUP_COVERAGE_CHECK)  # v20.5: health and backup coverage from the same facts
 PDB_ASSET = "policy.k8s.io/PodDisruptionBudget"
 
 ACTION_REQUIRED, INVESTIGATION, INFORMATIONAL, COMPLIANT = "Action Required", "Investigation Recommended", "Informational", "Compliant"
@@ -438,8 +443,9 @@ def refresh_facts(facts, container, skipped):
 
 
 def check_gke_operations(scope, scope_id, job_id, *, sink, now=None):
-    """*GKE Upgrade Readiness*, *GKE Observability* (v18.2) and *GKE Cluster Health* (v20.5) from the scope's cluster and PodDisruptionBudget
-    listings — the third record from the same facts, no further call."""
+    """*GKE Upgrade Readiness*, *GKE Observability* (v18.2), *GKE Cluster Health* and *GKE Backup Coverage* (v20.5) from the scope's cluster
+    and PodDisruptionBudget listings — health from the same facts with no further call, coverage from one more inventory read (the plans and
+    backups) joined to them."""
     print(f"🔧 [{job_id}] Checking GKE upgrade readiness and observability under {scope} {scope_id}...")
     parent = f"{scope}s/{scope_id}"
     try:
@@ -466,3 +472,13 @@ def check_gke_operations(scope, scope_id, job_id, *, sink, now=None):
     skipped.write(sink, job_id)
     write_rows(sink, job_id, OBSERVABILITY_CHECK, [row for fact in facts for row in observability_rows(fact)], OBSERVABILITY_ALL_CLEAR)
     write_rows(sink, job_id, CLUSTER_HEALTH_CHECK, [row for fact in facts for row in cluster_health_rows(fact, now)], HEALTH_ALL_CLEAR)  # v20.5
+    coverage = []  # v20.5: GKE Backup Coverage — one inventory read of the plans and backups under the scope, joined to the same clusters
+    if facts:
+        try:
+            from app.checks.network_edge import list_assets  # here, not at the top: network_edge imports this module's statuses
+            coverage = backup_rows(facts, list_assets(asset_client, parent, BACKUP_TYPES), now, parse_time)
+        except Exception as e:  # noqa: BLE001 — the plans could not be read: the record says so, the other three stand
+            not_read = NotChecked(BACKUP_COVERAGE_CHECK)
+            not_read.add(parent, e, detail="the Backup for GKE plans and backups (the inventory read failed)")
+            not_read.write(sink, job_id)
+    write_rows(sink, job_id, BACKUP_COVERAGE_CHECK, coverage, BACKUP_ALL_CLEAR if facts else "No GKE cluster under the scope.")
